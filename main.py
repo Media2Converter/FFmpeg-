@@ -7,7 +7,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg Converter API")
+app = FastAPI(title="FFmpeg Universal Converter API")
 
 # Lovableのフロントエンドからのアクセスを許可（CORS設定）
 app.add_middleware(
@@ -23,20 +23,22 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# 画像のメニューにある全フォーマット＋基本形式に対応（Render 512MB RAM向け省メモリ設定）
+# どのデバイスでも再生可能な互換性重視のFFmpegオプション
+# - pix_fmt yuv420p: スマホや古いプレイヤーでも必ず再生できる色空間に固定
+# - movflags +faststart: Web・スマホ再生時にメタデータを先頭に置き、ストリーミング再生を可能にする
 FORMAT_OPTIONS = {
-    # --- 動画形式 ---
-    "mp4":  {"ext": "mp4",  "args": ["-vcodec", "libx264", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
-    "m4v":  {"ext": "m4v",  "args": ["-vcodec", "libx264", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
-    "mov":  {"ext": "mov",  "args": ["-vcodec", "libx264", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
-    "avi":  {"ext": "avi",  "args": ["-vcodec", "libx264", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
-    "mkv":  {"ext": "mkv",  "args": ["-vcodec", "libx264", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
-    "webm": {"ext": "webm", "args": ["-vcodec", "libvpx-vp9", "-deadline", "realtime", "-cpu-used", "4", "-crf", "32", "-b:v", "0", "-acodec", "libopus"]},
+    # --- 動画形式（H.264 + AAC + yuv420p で全デバイス互換） ---
+    "mp4":  {"ext": "mp4",  "args": ["-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k", "-movflags", "+faststart"]},
+    "m4v":  {"ext": "m4v",  "args": ["-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k", "-movflags", "+faststart"]},
+    "mov":  {"ext": "mov",  "args": ["-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k", "-movflags", "+faststart"]},
+    "avi":  {"ext": "avi",  "args": ["-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
+    "mkv":  {"ext": "mkv",  "args": ["-vcodec", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast", "-crf", "26", "-acodec", "aac", "-b:a", "128k"]},
+    "webm": {"ext": "webm", "args": ["-vcodec", "libvpx-vp9", "-pix_fmt", "yuv420p", "-deadline", "realtime", "-cpu-used", "4", "-crf", "32", "-b:v", "0", "-acodec", "libopus"]},
     "3gp":  {"ext": "3gp",  "args": ["-vcodec", "h263", "-s", "352x288", "-r", "15", "-acodec", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k"]},
     "3g2":  {"ext": "3g2",  "args": ["-vcodec", "h263", "-s", "352x288", "-r", "15", "-acodec", "aac", "-ar", "16000", "-ac", "1", "-b:a", "32k"]},
     "gif":  {"ext": "gif",  "args": ["-vf", "fps=10,scale=480:-1:flags=lanczos", "-loop", "0"]},
 
-    # --- 音声形式 ---
+    # --- 音声形式（汎用標準コーデック） ---
     "mp3":    {"ext": "mp3",  "args": ["-vn", "-acodec", "libmp3lame", "-q:a", "2"]},
     "wav":    {"ext": "wav",  "args": ["-vn", "-acodec", "pcm_s16le"]},
     "aac":    {"ext": "aac",  "args": ["-vn", "-acodec", "aac", "-b:a", "192k"]},
@@ -56,7 +58,7 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg server is running"}
+    return {"status": "ok", "message": "FFmpeg Universal Server is running"}
 
 @app.post("/convert")
 async def convert_media(
@@ -64,7 +66,6 @@ async def convert_media(
     file: UploadFile = File(...),
     format: str = Form(...)
 ):
-    # 大文字・小文字や前後の空白・ドットを正規化（例: "AMR_NB" -> "amr_nb"）
     target_key = format.lower().strip().lstrip(".")
     if target_key not in FORMAT_OPTIONS:
         raise HTTPException(
@@ -88,6 +89,7 @@ async def convert_media(
             while chunk := await file.read(1024 * 1024):
                 buffer.write(chunk)
 
+        # どのデバイスでも再生できるように互換オプションを適用して変換
         cmd = [
             "ffmpeg",
             "-y",
