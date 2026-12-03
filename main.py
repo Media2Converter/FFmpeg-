@@ -8,7 +8,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg Strict 14-Param Converter API")
+app = FastAPI(title="FFmpeg Ultimate Spec Converter API")
 
 # Lovableのフロントエンドからのアクセスを許可（CORS設定）
 app.add_middleware(
@@ -30,37 +30,35 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Strict 14-Param Server is running"}
+    return {"status": "ok", "message": "FFmpeg Ultimate Server is running"}
 
 @app.post("/convert")
 async def convert_media(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Form(...),
-    # --- ご要望の14項目パラメータ ---
-    vcodec: Optional[str] = Form(None),         # 1. ビデオコーデック
-    pix_fmt: Optional[str] = Form(None),        # 2. ピクセル形式
-    aspect: Optional[str] = Form(None),         # 3. 縦横比
-    resolution: Optional[str] = Form(None),     # 4. 解像度
-    video_bitrate: Optional[str] = Form(None),  # 5. ビデオビットレート
-    fps: Optional[str] = Form(None),            # 6. フレームレート
-    start_time: Optional[str] = Form(None),     # 7. 開始時間
-    end_time: Optional[str] = Form(None),       # 8. 終了時間
-    speed: Optional[str] = Form(None),          # 9. 再生速度
-    acodec: Optional[str] = Form(None),         # 10. オーディオコーデック
-    audio_bitrate: Optional[str] = Form(None),  # 11. オーディオビットレート
-    channels: Optional[str] = Form(None),       # 12. チャンネル数
-    sample_rate: Optional[str] = Form(None),    # 13. サンプリング
-    volume: Optional[str] = Form(None)          # 14. 音量 (dB)
+    # ユーザー指定の全パラメータ
+    vcodec: Optional[str] = Form(None),         # ビデオコーデック
+    pix_fmt: Optional[str] = Form(None),        # ピクセル形式
+    aspect: Optional[str] = Form(None),         # 縦横比
+    resolution: Optional[str] = Form(None),     # 解像度 (128x96 〜 3840x2160)
+    video_bitrate: Optional[str] = Form(None),  # ビデオビットレート (1kbps 〜 32768kbps)
+    fps: Optional[str] = Form(None),            # フレームレート
+    start_time: Optional[str] = Form(None),     # 開始時間
+    end_time: Optional[str] = Form(None),       # 終了時間
+    speed: Optional[str] = Form(None),          # 再生速度
+    acodec: Optional[str] = Form(None),         # オーディオコーデック
+    audio_bitrate: Optional[str] = Form(None),  # オーディオビットレート (1kbps 〜 32768kbps)
+    channels: Optional[str] = Form(None),       # チャンネル数
+    sample_rate: Optional[str] = Form(None),    # サンプリング (1000Hz 〜 192000Hz)
+    volume: Optional[str] = Form(None)          # 音量 (dB)
 ):
     target_ext = format.lower().strip().lstrip(".")
     
     print(f"--- 変換リクエスト受信 ---")
     print(f"ファイル: {file.filename} -> 形式: {target_ext}")
-    print(f"1.vcodec: {vcodec}, 2.pix_fmt: {pix_fmt}, 3.aspect: {aspect}, 4.resolution: {resolution}")
-    print(f"5.v_bitrate: {video_bitrate}, 6.fps: {fps}, 7.start: {start_time}, 8.end: {end_time}")
-    print(f"9.speed: {speed}, 10.acodec: {acodec}, 11.a_bitrate: {audio_bitrate}")
-    print(f"12.channels: {channels}, 13.sample_rate: {sample_rate}, 14.volume: {volume}")
+    print(f"vcodec: {vcodec}, pix_fmt: {pix_fmt}, resolution: {resolution}, v_bitrate: {video_bitrate}")
+    print(f"acodec: {acodec}, a_bitrate: {audio_bitrate}, sample_rate: {sample_rate}, volume: {volume}")
 
     work_dir = tempfile.mkdtemp(prefix="ffmpeg_")
     input_filename = file.filename or f"input_{uuid.uuid4().hex}"
@@ -85,23 +83,20 @@ async def convert_media(
         probe_res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         has_video_stream = bool(probe_res.stdout.strip())
 
-        # FFmpegコマンドの組み立て開始
         cmd = ["ffmpeg", "-y", "-threads", "1"]
 
-        # 7. 開始時間 (-ss) は入力ファイルの前に配置
+        # 開始時間 (-ss)
         if start_time and start_time.lower() not in ["none", "null", ""]:
             cmd.extend(["-ss", str(start_time)])
 
         cmd.extend(["-i", input_path])
 
-        # 8. 終了時間 (-to)
+        # 終了時間 (-to)
         if end_time and end_time.lower() not in ["none", "null", ""]:
             cmd.extend(["-to", str(end_time)])
 
-        # --- 映像フィルターおよびオプションの構築 ---
+        # --- 映像パラメータの正規化と適用 ---
         video_filters = []
-
-        # 9. 再生速度 (ビデオ用 setpts)
         if speed and speed.lower() not in ["none", "null", ""] and has_video_stream:
             try:
                 spd_val = float(speed)
@@ -111,50 +106,64 @@ async def convert_media(
                 pass
 
         if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
-            # 1. ビデオコーデック
-            cmd.extend(["-vcodec", vcodec])
+            vc_lower = vcodec.lower().strip()
+            # コーデック名の正規化・マッピング
+            if vc_lower in ["h.264", "h264"]:
+                real_vcodec = "libx264"
+            elif vc_lower in ["h.265", "h265", "hevc"]:
+                real_vcodec = "libx265"
+            elif vc_lower in ["h.263", "h263"]:
+                real_vcodec = "h263"
+            elif vc_lower in ["divx"]:
+                real_vcodec = "mpeg4" # DIVX互換のためmpeg4を指定しvtagを設定
+            elif vc_lower in ["mpeg-4", "mpeg4"]:
+                real_vcodec = "mpeg4"
+            elif vc_lower in ["mjpeg"]:
+                real_vcodec = "mjpeg"
+            else:
+                real_vcodec = vcodec
 
-            # 2. ピクセル形式
+            cmd.extend(["-vcodec", real_vcodec])
+
+            if vc_lower == "divx":
+                cmd.extend(["-vtag", "DX50"])
+
+            # ピクセル形式
             if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
                 cmd.extend(["-pix_fmt", pix_fmt])
 
-            # 3. 縦横比
+            # 縦横比
             if aspect and aspect.lower() not in ["none", "null", ""]:
                 cmd.extend(["-aspect", aspect])
 
-            # 4. 解像度
+            # 解像度 (128x96 〜 3840x2160 対応)
             if resolution and resolution.lower() not in ["none", "null", ""]:
                 cmd.extend(["-s", resolution])
 
-            # 6. フレームレート
+            # フレームレート
             if fps and fps.lower() not in ["none", "null", ""]:
                 cmd.extend(["-r", str(fps)])
 
-            # 5. ビデオビットレート（指定がなければ品質優先でCRF維持、指定があれば厳守）
+            # ビデオビットレート (1kbps 〜 32768kbps 対応)
             if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:v", video_bitrate])
 
-            # 映像フィルター適用
             if video_filters:
                 cmd.extend(["-vf", ",".join(video_filters)])
 
-            # MP4/MOV系の場合は互換性のためfaststart付与
             if target_ext in ["mp4", "m4v", "mov"]:
                 cmd.extend(["-movflags", "+faststart"])
         else:
             cmd.append("-vn")
 
-        # --- 音声フィルターおよびオプションの構築 ---
+        # --- 音声パラメータの正規化と適用 ---
         audio_filters = []
-
-        # 14. 音量 (dB指定対応 例: "3dB", "-2dB" や数値のみの場合はそのままvolumeフィルタへ)
         if volume and volume.lower() not in ["none", "null", ""]:
             vol_str = str(volume).strip()
             if not vol_str.lower().endswith("db"):
                 vol_str += "dB"
             audio_filters.append(f"volume={vol_str}")
 
-        # 9. 再生速度 (オーディオ用 atempo)
         if speed and speed.lower() not in ["none", "null", ""]:
             try:
                 spd_val = float(speed)
@@ -164,22 +173,53 @@ async def convert_media(
                 pass
 
         if acodec and acodec.lower() not in ["none", "null", "", "vn"]:
-            # 10. オーディオコーデック
-            cmd.extend(["-acodec", acodec])
+            ac_lower = acodec.lower().strip()
+            # 音声コーデックの正規化・マッピング
+            if ac_lower in ["opus"]:
+                real_acodec = "libopus"
+            elif ac_lower in ["ogg", "vorbis"]:
+                real_acodec = "libvorbis"
+            elif ac_lower in ["mp3"]:
+                real_acodec = "libmp3lame"
+            elif ac_lower in ["eac3"]:
+                real_acodec = "eac3"
+            elif ac_lower in ["ac3"]:
+                real_acodec = "ac3"
+            elif ac_lower in ["aac"]:
+                real_acodec = "aac"
+            elif ac_lower in ["amr_nb", "amr-nb"]:
+                real_acodec = "libopencore_amrnb"
+            elif ac_lower in ["amr_wb", "amr-wb"]:
+                real_acodec = "libopencore_amrwb"
+            elif "pcm" in ac_lower or "adpcm" in ac_lower:
+                # PCM / ADPCM のビット数指定等に対応
+                if "8" in ac_lower:
+                    real_acodec = "pcm_u8"
+                elif "24" in ac_lower:
+                    real_acodec = "pcm_s24le"
+                elif "32" in ac_lower:
+                    real_acodec = "pcm_s32le"
+                elif "adpcm" in ac_lower:
+                    real_acodec = "adpcm_ms"
+                else:
+                    real_acodec = "pcm_s16le" # デフォルト16bit PCM
+            else:
+                real_acodec = acodec
 
-            # 12. チャンネル数
+            cmd.extend(["-acodec", real_acodec])
+
+            # チャンネル数
             if channels and channels.lower() not in ["none", "null", ""]:
                 cmd.extend(["-ac", str(channels)])
 
-            # 13. サンプリングレート
+            # サンプリングレート (1000Hz 〜 192000Hz 対応)
             if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-ar", str(sample_rate)])
 
-            # 音声フィルター適用
             if audio_filters:
                 cmd.extend(["-af", ",".join(audio_filters)])
 
-            # 11. オーディオビットレート
+            # オーディオビットレート (1kbps 〜 32768kbps 対応)
             if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:a", audio_bitrate])
         else:
