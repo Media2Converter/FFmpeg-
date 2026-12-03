@@ -8,7 +8,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg Strict Spec Converter API")
+app = FastAPI(title="FFmpeg Robust Converter API")
 
 # Lovableのフロントエンドからのアクセスを許可（CORS設定）
 app.add_middleware(
@@ -30,14 +30,13 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Strict Spec Server is running"}
+    return {"status": "ok", "message": "FFmpeg Robust Server is running"}
 
 @app.post("/convert")
 async def convert_media(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Form(...),
-    # フロントエンドから送られてくるすべてのスペック（指定がない場合はNone）
     vcodec: Optional[str] = Form(None),
     acodec: Optional[str] = Form(None),
     resolution: Optional[str] = Form(None),
@@ -47,11 +46,9 @@ async def convert_media(
 ):
     target_ext = format.lower().strip().lstrip(".")
     
-    # ログに出力してフロントエンドから何が送られてきたかRender上で確認できるようにする
     print(f"--- 変換リクエスト受信 ---")
     print(f"ファイル名: {file.filename}, 出力形式: {target_ext}")
-    print(f"vcodec: {vcodec}, acodec: {acodec}, resolution: {resolution}")
-    print(f"video_bitrate: {video_bitrate}, audio_bitrate: {audio_bitrate}, fps: {fps}")
+    print(f"vcodec: {vcodec}, acodec: {acodec}")
 
     work_dir = tempfile.mkdtemp(prefix="ffmpeg_")
     input_filename = file.filename or f"input_{uuid.uuid4().hex}"
@@ -65,52 +62,69 @@ async def convert_media(
             while chunk := await file.read(1024 * 1024):
                 buffer.write(chunk)
 
-        # 基本コマンドの組み立て（上書きを防ぐため余計なデフォルト付与を排除）
+        # 1. まず入力ファイルに「映像ストリーム」が含まれているかプローブ（確認）する
+        probe_cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "v:0",
+            "-show_entries", "stream=codec_type",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            input_path
+        ]
+        probe_res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        has_video_stream = bool(probe_res.stdout.strip())
+
+        # 基本コマンドの組み立て
         cmd = ["ffmpeg", "-y", "-threads", "1", "-i", input_path]
 
-        # 1. ビデオコーデックの適用（フロントエンドの指定をそのまま使用）
-        if vcodec and vcodec.lower() not in ["none", "null", ""]:
+        # 2. 映像処理の判定
+        # 入力に映像があり、かつフロントエンドから無効化（none/null）されていなければ映像を処理
+        if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
             cmd.extend(["-vcodec", vcodec])
-            
-            # 互換性のための最低限のピクセルフォーマット（yuv420p）のみ保証
             cmd.extend(["-pix_fmt", "yuv420p"])
 
-            # 解像度の指定があれば適用
             if resolution and resolution.lower() not in ["none", "null", ""]:
                 cmd.extend(["-s", resolution])
-
-            # フレームレートの指定があれば適用
             if fps and fps.lower() not in ["none", "null", ""]:
                 cmd.extend(["-r", str(fps)])
-
-            # 動画ビットレートの指定があれば適用
             if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:v", video_bitrate])
             else:
-                cmd.extend(["-crf", "24"]) # ビットレート未指定時は標準画質プリセット
+                cmd.extend(["-crf", "24"])
 
-            # MP4/MOV系の場合は再生互換性（faststart）を付与
             if target_ext in ["mp4", "m4v", "mov"]:
                 cmd.extend(["-movflags", "+faststart"])
         else:
-            # 動画なし（音声のみ抽出する場合）
+            # 入力に映像がない場合、または音声専用フォーマット（mp3, wav等）の場合は映像を無効化
             cmd.append("-vn")
 
-        # 2. オーディオコーデックの適用（フロントエンドの指定をそのまま使用）
-        if acodec and acodec.lower() not in ["none", "null", ""]:
+        # 3. 音声処理の判定（フロントエンド指定があればそれを優先、なければフォーマット標準のコーデックを自動補完）
+        if acodec and acodec.lower() not in ["none", "null", "", "vn"]:
             cmd.extend(["-acodec", acodec])
-
-            # 音声ビットレートの指定があれば適用
-            if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
-                cmd.extend(["-b:a", audio_bitrate])
-            else:
-                if target_ext not in ["wav", "flac", "aiff", "raw"]:
-                    cmd.extend(["-b:a", "128k"])
         else:
-            # 音声なし
-            cmd.append("-an")
+            # 音声コーデック指定が漏れている場合の自動フォールバック（エラー防止）
+            if target_ext in ["mp3"]:
+                cmd.extend(["-acodec", "libmp3lame"])
+            elif target_ext in ["wav", "raw"]:
+                cmd.extend(["-acodec", "pcm_s16le"])
+            elif target_ext in ["flac"]:
+                cmd.extend(["-acodec", "flac"])
+            elif target_ext in ["ogg"]:
+                cmd.extend(["-acodec", "libvorbis"])
+            elif target_ext in ["opus"]:
+                cmd.extend(["-acodec", "libopus"])
+            elif target_ext in ["aiff"]:
+                cmd.extend(["-acodec", "pcm_s16be"])
+            else:
+                cmd.extend(["-acodec", "aac"]) # 動画コンテナ等のデフォルト音声
 
-        # 3. 出力ファイルのフォーマット強制指定と出力パス
+        # 音声ビットレート等の設定
+        if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
+            cmd.extend(["-b:a", audio_bitrate])
+        else:
+            if target_ext not in ["wav", "flac", "aiff", "raw"]:
+                cmd.extend(["-b:a", "128k"])
+
+        # 出力先の指定
         cmd.extend(["-threads", "1", output_path])
 
         print(f"実行コマンド: {' '.join(cmd)}")
@@ -133,7 +147,6 @@ async def convert_media(
 
         background_tasks.add_task(cleanup_dir, work_dir)
 
-        # 各フォーマットに応じた正しいMIMEタイプを自動判定
         mime_map = {
             "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime",
             "avi": "video/x-msvideo", "mkv": "video/x-matroska", "webm": "video/webm",
