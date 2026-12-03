@@ -8,7 +8,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg Dynamic Spec Converter API")
+app = FastAPI(title="FFmpeg Strict Spec Converter API")
 
 # Lovableのフロントエンドからのアクセスを許可（CORS設定）
 app.add_middleware(
@@ -25,72 +25,39 @@ app.add_middleware(
     expose_headers=["Content-Disposition"],
 )
 
-# 各フォーマットのデフォルト標準設定（フロントエンドからの指定がない場合に使用）
-DEFAULT_FORMAT_CONFIGS = {
-    "mp4":  {"ext": "mp4",  "mime": "video/mp4",  "vcodec": "libx264", "acodec": "aac", "container": "mp4"},
-    "m4v":  {"ext": "m4v",  "mime": "video/x-m4v", "vcodec": "libx264", "acodec": "aac", "container": "ipod"},
-    "mov":  {"ext": "mov",  "mime": "video/quicktime", "vcodec": "libx264", "acodec": "aac", "container": "mov"},
-    "avi":  {"ext": "avi",  "mime": "video/x-msvideo", "vcodec": "mpeg4", "acodec": "libmp3lame", "container": "avi"},
-    "mkv":  {"ext": "mkv",  "mime": "video/x-matroska", "vcodec": "libx264", "acodec": "aac", "container": "matroska"},
-    "webm": {"ext": "webm", "mime": "video/webm", "vcodec": "libvpx-vp9", "acodec": "libopus", "container": "webm"},
-    "3gp":  {"ext": "3gp",  "mime": "video/3gpp",  "vcodec": "h263", "acodec": "aac", "container": "3gp"},
-    "3g2":  {"ext": "3g2",  "mime": "video/3gpp2", "vcodec": "h263", "acodec": "aac", "container": "3g2"},
-    "gif":  {"ext": "gif",  "mime": "image/gif",   "vcodec": "gif", "acodec": None, "container": "gif"},
-    
-    "mp3":    {"ext": "mp3",    "mime": "audio/mpeg",  "vcodec": None, "acodec": "libmp3lame", "container": "mp3"},
-    "wav":    {"ext": "wav",    "mime": "audio/wav",   "vcodec": None, "acodec": "pcm_s16le", "container": "wav"},
-    "aac":    {"ext": "aac",    "mime": "audio/aac",   "vcodec": None, "acodec": "aac", "container": "adts"},
-    "ogg":    {"ext": "ogg",    "mime": "audio/ogg",   "vcodec": None, "acodec": "libvorbis", "container": "ogg"},
-    "opus":   {"ext": "opus",   "mime": "audio/opus",  "vcodec": None, "acodec": "libopus", "container": "opus"},
-    "flac":   {"ext": "flac",   "mime": "audio/flac",  "vcodec": None, "acodec": "flac", "container": "flac"},
-    "aiff":   {"ext": "aiff",   "mime": "audio/aiff",  "vcodec": None, "acodec": "pcm_s16be", "container": "aiff"},
-    "ac3":    {"ext": "ac3",    "mime": "audio/ac3",   "vcodec": None, "acodec": "ac3", "container": "ac3"},
-    "eac3":   {"ext": "eac3",   "mime": "audio/eac3",  "vcodec": None, "acodec": "eac3", "container": "eac3"},
-    "raw":    {"ext": "raw",    "mime": "application/octet-stream", "vcodec": None, "acodec": "pcm_s16le", "container": "s16le"},
-    "amr_nb": {"ext": "amr",    "mime": "audio/amr",   "vcodec": None, "acodec": "libopencore_amrnb", "container": "amr"},
-    "amr_wb": {"ext": "amr",    "mime": "audio/amr-wb", "vcodec": None, "acodec": "libopencore_amrwb", "container": "amr"},
-}
-
 def cleanup_dir(dir_path: str):
     shutil.rmtree(dir_path, ignore_errors=True)
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Dynamic Spec Server is running"}
+    return {"status": "ok", "message": "FFmpeg Strict Spec Server is running"}
 
 @app.post("/convert")
 async def convert_media(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Form(...),
-    # フロントエンドから動的に送られてくるスペック（オプション）
+    # フロントエンドから送られてくるすべてのスペック（指定がない場合はNone）
     vcodec: Optional[str] = Form(None),
     acodec: Optional[str] = Form(None),
-    resolution: Optional[str] = Form(None),  # 例: "1280x720", "640x480"
-    video_bitrate: Optional[str] = Form(None),  # 例: "1M", "800k"
-    audio_bitrate: Optional[str] = Form(None),  # 例: "128k", "192k"
-    fps: Optional[str] = Form(None)  # 例: "30", "24"
+    resolution: Optional[str] = Form(None),
+    video_bitrate: Optional[str] = Form(None),
+    audio_bitrate: Optional[str] = Form(None),
+    fps: Optional[str] = Form(None)
 ):
-    target_key = format.lower().strip().lstrip(".")
-    if target_key not in DEFAULT_FORMAT_CONFIGS:
-        raise HTTPException(
-            status_code=400,
-            detail=f"未対応のフォーマットです: {format}"
-        )
-
-    config = DEFAULT_FORMAT_CONFIGS[target_key]
-    out_ext = config["ext"]
-    mime_type = config["mime"]
-
-    # コーデックの決定（フロントエンド指定があれば優先、なければデフォルト）
-    final_vcodec = vcodec if vcodec else config["vcodec"]
-    final_acodec = acodec if acodec else config["acodec"]
+    target_ext = format.lower().strip().lstrip(".")
+    
+    # ログに出力してフロントエンドから何が送られてきたかRender上で確認できるようにする
+    print(f"--- 変換リクエスト受信 ---")
+    print(f"ファイル名: {file.filename}, 出力形式: {target_ext}")
+    print(f"vcodec: {vcodec}, acodec: {acodec}, resolution: {resolution}")
+    print(f"video_bitrate: {video_bitrate}, audio_bitrate: {audio_bitrate}, fps: {fps}")
 
     work_dir = tempfile.mkdtemp(prefix="ffmpeg_")
     input_filename = file.filename or f"input_{uuid.uuid4().hex}"
     input_path = os.path.join(work_dir, f"in_{input_filename}")
     base_name = os.path.splitext(input_filename)[0]
-    output_filename = f"{base_name}.{out_ext}"
+    output_filename = f"{base_name}.{target_ext}"
     output_path = os.path.join(work_dir, output_filename)
 
     try:
@@ -98,69 +65,55 @@ async def convert_media(
             while chunk := await file.read(1024 * 1024):
                 buffer.write(chunk)
 
-        # FFmpegコマンドの構築
-        cmd = ["ffmpeg", "-y", "-threads", "1", "-i", input_path, "-map_metadata", "-1"]
+        # 基本コマンドの組み立て（上書きを防ぐため余計なデフォルト付与を排除）
+        cmd = ["ffmpeg", "-y", "-threads", "1", "-i", input_path]
 
-        # コンテナフォーマット（-f）の指定
-        if config["container"]:
-            cmd.extend(["-f", config["container"]])
-
-        # 動画処理の設定
-        if final_vcodec and final_vcodec.lower() != "none":
-            cmd.extend(["-vcodec", final_vcodec])
+        # 1. ビデオコーデックの適用（フロントエンドの指定をそのまま使用）
+        if vcodec and vcodec.lower() not in ["none", "null", ""]:
+            cmd.extend(["-vcodec", vcodec])
             
-            # 互換性を保つための共通映像設定
-            if final_vcodec.lower() in ["libx264", "h264"]:
-                cmd.extend(["-profile:v", "main", "-level", "3.1", "-pix_fmt", "yuv420p", "-preset", "veryfast"])
-            elif final_vcodec.lower() == "libvpx-vp9":
-                cmd.extend(["-pix_fmt", "yuv420p", "-deadline", "realtime", "-cpu-used", "4"])
+            # 互換性のための最低限のピクセルフォーマット（yuv420p）のみ保証
+            cmd.extend(["-pix_fmt", "yuv420p"])
 
-            # 解像度の指定があれば追加
-            if resolution:
+            # 解像度の指定があれば適用
+            if resolution and resolution.lower() not in ["none", "null", ""]:
                 cmd.extend(["-s", resolution])
 
-            # フレームレートの指定があれば追加
-            if fps:
-                cmd.extend(["-r", fps])
+            # フレームレートの指定があれば適用
+            if fps and fps.lower() not in ["none", "null", ""]:
+                cmd.extend(["-r", str(fps)])
 
-            # 動画ビットレートの指定
-            if video_bitrate:
+            # 動画ビットレートの指定があれば適用
+            if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:v", video_bitrate])
             else:
-                cmd.extend(["-crf", "24"])
+                cmd.extend(["-crf", "24"]) # ビットレート未指定時は標準画質プリセット
 
-            # MP4/MOV系の場合はストリーミング再生対応のfaststart付与
-            if target_key in ["mp4", "m4v", "mov"]:
+            # MP4/MOV系の場合は再生互換性（faststart）を付与
+            if target_ext in ["mp4", "m4v", "mov"]:
                 cmd.extend(["-movflags", "+faststart"])
         else:
-            # 動画なし（音声のみ抽出またはGIF等）
+            # 動画なし（音声のみ抽出する場合）
             cmd.append("-vn")
 
-        # 音声処理の設定
-        if final_acodec and final_acodec.lower() != "none":
-            cmd.extend(["-acodec", final_acodec])
-            
-            # 音声フォーマットごとの標準設定
-            if final_acodec.lower() == "libmp3lame":
-                cmd.extend(["-id3v2_version", "3"])
+        # 2. オーディオコーデックの適用（フロントエンドの指定をそのまま使用）
+        if acodec and acodec.lower() not in ["none", "null", ""]:
+            cmd.extend(["-acodec", acodec])
 
-            # サンプリングレートとチャンネル数の標準化（全デバイス再生互換）
-            if target_key in ["amr_nb"]:
-                cmd.extend(["-ar", "8000", "-ac", "1"])
-            elif target_key in ["amr_wb"]:
-                cmd.extend(["-ar", "16000", "-ac", "1"])
-            else:
-                cmd.extend(["-ar", "44100", "-ac", "2"])
-
-            # 音声ビットレートの指定
-            if audio_bitrate:
+            # 音声ビットレートの指定があれば適用
+            if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:a", audio_bitrate])
             else:
-                if target_key not in ["wav", "flac", "aiff", "raw"]:
+                if target_ext not in ["wav", "flac", "aiff", "raw"]:
                     cmd.extend(["-b:a", "128k"])
+        else:
+            # 音声なし
+            cmd.append("-an")
 
-        # 出力パスの追加
+        # 3. 出力ファイルのフォーマット強制指定と出力パス
         cmd.extend(["-threads", "1", output_path])
+
+        print(f"実行コマンド: {' '.join(cmd)}")
 
         result = subprocess.run(
             cmd,
@@ -171,6 +124,7 @@ async def convert_media(
         )
 
         if result.returncode != 0 or not os.path.exists(output_path):
+            print(f"FFmpegエラー出力:\n{result.stderr}")
             cleanup_dir(work_dir)
             raise HTTPException(
                 status_code=500,
@@ -178,6 +132,18 @@ async def convert_media(
             )
 
         background_tasks.add_task(cleanup_dir, work_dir)
+
+        # 各フォーマットに応じた正しいMIMEタイプを自動判定
+        mime_map = {
+            "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime",
+            "avi": "video/x-msvideo", "mkv": "video/x-matroska", "webm": "video/webm",
+            "3gp": "video/3gpp", "3g2": "video/3gpp2", "gif": "image/gif",
+            "mp3": "audio/mpeg", "wav": "audio/wav", "aac": "audio/aac",
+            "ogg": "audio/ogg", "opus": "audio/opus", "flac": "audio/flac",
+            "aiff": "audio/aiff", "ac3": "audio/ac3", "eac3": "audio/eac3",
+            "amr": "audio/amr"
+        }
+        mime_type = mime_map.get(target_ext, "application/octet-stream")
 
         return FileResponse(
             path=output_path,
