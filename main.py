@@ -8,9 +8,8 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg Ultimate Spec Converter API")
+app = FastAPI(title="FFmpeg Debug Converter API")
 
-# Lovableのフロントエンドからのアクセスを許可（CORS設定）
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
@@ -30,36 +29,30 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Ultimate Server is running"}
+    return {"status": "ok", "message": "FFmpeg Debug Server is running"}
 
 @app.post("/convert")
 async def convert_media(
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Form(...),
-    # ユーザー指定の全パラメータ
-    vcodec: Optional[str] = Form(None),         # ビデオコーデック
-    pix_fmt: Optional[str] = Form(None),        # ピクセル形式
-    aspect: Optional[str] = Form(None),         # 縦横比
-    resolution: Optional[str] = Form(None),     # 解像度 (128x96 〜 3840x2160)
-    video_bitrate: Optional[str] = Form(None),  # ビデオビットレート (1kbps 〜 32768kbps)
-    fps: Optional[str] = Form(None),            # フレームレート
-    start_time: Optional[str] = Form(None),     # 開始時間
-    end_time: Optional[str] = Form(None),       # 終了時間
-    speed: Optional[str] = Form(None),          # 再生速度
-    acodec: Optional[str] = Form(None),         # オーディオコーデック
-    audio_bitrate: Optional[str] = Form(None),  # オーディオビットレート (1kbps 〜 32768kbps)
-    channels: Optional[str] = Form(None),       # チャンネル数
-    sample_rate: Optional[str] = Form(None),    # サンプリング (1000Hz 〜 192000Hz)
-    volume: Optional[str] = Form(None)          # 音量 (dB)
+    vcodec: Optional[str] = Form(None),
+    pix_fmt: Optional[str] = Form(None),
+    aspect: Optional[str] = Form(None),
+    resolution: Optional[str] = Form(None),
+    video_bitrate: Optional[str] = Form(None),
+    fps: Optional[str] = Form(None),
+    start_time: Optional[str] = Form(None),
+    end_time: Optional[str] = Form(None),
+    speed: Optional[str] = Form(None),
+    acodec: Optional[str] = Form(None),
+    audio_bitrate: Optional[str] = Form(None),
+    channels: Optional[str] = Form(None),
+    sample_rate: Optional[str] = Form(None),
+    volume: Optional[str] = Form(None)
 ):
     target_ext = format.lower().strip().lstrip(".")
     
-    print(f"--- 変換リクエスト受信 ---")
-    print(f"ファイル: {file.filename} -> 形式: {target_ext}")
-    print(f"vcodec: {vcodec}, pix_fmt: {pix_fmt}, resolution: {resolution}, v_bitrate: {video_bitrate}")
-    print(f"acodec: {acodec}, a_bitrate: {audio_bitrate}, sample_rate: {sample_rate}, volume: {volume}")
-
     work_dir = tempfile.mkdtemp(prefix="ffmpeg_")
     input_filename = file.filename or f"input_{uuid.uuid4().hex}"
     input_path = os.path.join(work_dir, f"in_{input_filename}")
@@ -85,17 +78,14 @@ async def convert_media(
 
         cmd = ["ffmpeg", "-y", "-threads", "1"]
 
-        # 開始時間 (-ss)
         if start_time and start_time.lower() not in ["none", "null", ""]:
             cmd.extend(["-ss", str(start_time)])
 
         cmd.extend(["-i", input_path])
 
-        # 終了時間 (-to)
         if end_time and end_time.lower() not in ["none", "null", ""]:
             cmd.extend(["-to", str(end_time)])
 
-        # --- 映像パラメータの正規化と適用 ---
         video_filters = []
         if speed and speed.lower() not in ["none", "null", ""] and has_video_stream:
             try:
@@ -107,7 +97,6 @@ async def convert_media(
 
         if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
             vc_lower = vcodec.lower().strip()
-            # コーデック名の正規化・マッピング
             if vc_lower in ["h.264", "h264"]:
                 real_vcodec = "libx264"
             elif vc_lower in ["h.265", "h265", "hevc"]:
@@ -115,7 +104,7 @@ async def convert_media(
             elif vc_lower in ["h.263", "h263"]:
                 real_vcodec = "h263"
             elif vc_lower in ["divx"]:
-                real_vcodec = "mpeg4" # DIVX互換のためmpeg4を指定しvtagを設定
+                real_vcodec = "mpeg4"
             elif vc_lower in ["mpeg-4", "mpeg4"]:
                 real_vcodec = "mpeg4"
             elif vc_lower in ["mjpeg"]:
@@ -124,27 +113,17 @@ async def convert_media(
                 real_vcodec = vcodec
 
             cmd.extend(["-vcodec", real_vcodec])
-
             if vc_lower == "divx":
                 cmd.extend(["-vtag", "DX50"])
 
-            # ピクセル形式
             if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
                 cmd.extend(["-pix_fmt", pix_fmt])
-
-            # 縦横比
             if aspect and aspect.lower() not in ["none", "null", ""]:
                 cmd.extend(["-aspect", aspect])
-
-            # 解像度 (128x96 〜 3840x2160 対応)
             if resolution and resolution.lower() not in ["none", "null", ""]:
                 cmd.extend(["-s", resolution])
-
-            # フレームレート
             if fps and fps.lower() not in ["none", "null", ""]:
                 cmd.extend(["-r", str(fps)])
-
-            # ビデオビットレート (1kbps 〜 32768kbps 対応)
             if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:v", video_bitrate])
 
@@ -156,7 +135,6 @@ async def convert_media(
         else:
             cmd.append("-vn")
 
-        # --- 音声パラメータの正規化と適用 ---
         audio_filters = []
         if volume and volume.lower() not in ["none", "null", ""]:
             vol_str = str(volume).strip()
@@ -174,7 +152,6 @@ async def convert_media(
 
         if acodec and acodec.lower() not in ["none", "null", "", "vn"]:
             ac_lower = acodec.lower().strip()
-            # 音声コーデックの正規化・マッピング
             if ac_lower in ["opus"]:
                 real_acodec = "libopus"
             elif ac_lower in ["ogg", "vorbis"]:
@@ -192,7 +169,6 @@ async def convert_media(
             elif ac_lower in ["amr_wb", "amr-wb"]:
                 real_acodec = "libopencore_amrwb"
             elif "pcm" in ac_lower or "adpcm" in ac_lower:
-                # PCM / ADPCM のビット数指定等に対応
                 if "8" in ac_lower:
                     real_acodec = "pcm_u8"
                 elif "24" in ac_lower:
@@ -202,24 +178,20 @@ async def convert_media(
                 elif "adpcm" in ac_lower:
                     real_acodec = "adpcm_ms"
                 else:
-                    real_acodec = "pcm_s16le" # デフォルト16bit PCM
+                    real_acodec = "pcm_s16le"
             else:
                 real_acodec = acodec
 
             cmd.extend(["-acodec", real_acodec])
 
-            # チャンネル数
             if channels and channels.lower() not in ["none", "null", ""]:
                 cmd.extend(["-ac", str(channels)])
-
-            # サンプリングレート (1000Hz 〜 192000Hz 対応)
             if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-ar", str(sample_rate)])
 
             if audio_filters:
                 cmd.extend(["-af", ",".join(audio_filters)])
 
-            # オーディオビットレート (1kbps 〜 32768kbps 対応)
             if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:a", audio_bitrate])
         else:
@@ -238,11 +210,12 @@ async def convert_media(
         )
 
         if result.returncode != 0 or not os.path.exists(output_path):
-            print(f"FFmpegエラー出力:\n{result.stderr}")
+            error_msg = result.stderr.strip()
+            print(f"FFmpegエラー詳細:\n{error_msg}")
             cleanup_dir(work_dir)
             raise HTTPException(
                 status_code=500,
-                detail=f"FFmpeg変換エラー: {result.stderr[-500:]}"
+                detail=f"FFmpegエラー: {error_msg[-1000:]}"
             )
 
         background_tasks.add_task(cleanup_dir, work_dir)
