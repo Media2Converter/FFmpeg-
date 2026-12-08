@@ -8,7 +8,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg Debug Converter API")
+app = FastAPI(title="FFmpeg RAW-Compatible Converter API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,7 +29,58 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Debug Server is running"}
+    return {"status": "ok", "message": "FFmpeg RAW-Compatible Server is running"}
+
+def resolve_acodec(acodec: Optional[str], target_ext: str) -> Optional[str]:
+    if not acodec or acodec.lower() in ["none", "null", ""]:
+        if target_ext == "raw":
+            return "pcm_s16le"
+        return None
+    if acodec.lower() == "vn":
+        return None
+
+    ac_lower = acodec.lower().strip()
+    if ac_lower in ["opus"]:
+        return "libopus"
+    elif ac_lower in ["ogg", "vorbis"]:
+        return "libvorbis"
+    elif ac_lower in ["mp3"]:
+        return "libmp3lame"
+    elif ac_lower in ["eac3"]:
+        return "eac3"
+    elif ac_lower in ["ac3"]:
+        return "ac3"
+    elif ac_lower in ["aac"]:
+        return "aac"
+    elif ac_lower in ["amr_nb", "amr-nb"]:
+        return "libopencore_amrnb"
+    elif ac_lower in ["amr_wb", "amr-wb"]:
+        return "libopencore_amrwb"
+    elif "pcm" in ac_lower or "adpcm" in ac_lower:
+        if "8" in ac_lower:
+            return "pcm_u8"
+        elif "24" in ac_lower:
+            return "pcm_s24le"
+        elif "32" in ac_lower:
+            return "pcm_s32le"
+        elif "adpcm" in ac_lower:
+            return "adpcm_ms"
+        else:
+            return "pcm_s16le"
+    return acodec
+
+def build_atempo_filters(speed_val: float) -> list[str]:
+    # atempoは0.5〜2.0の範囲で指定する必要があるため分割して連結
+    filters = []
+    rem = speed_val
+    while rem > 2.0:
+        filters.append("atempo=2.0")
+        rem /= 2.0
+    while rem < 0.5:
+        filters.append("atempo=0.5")
+        rem /= 0.5
+    filters.append(f"atempo={rem:.6g}")
+    return filters
 
 @app.post("/convert")
 async def convert_media(
@@ -52,7 +103,8 @@ async def convert_media(
     volume: Optional[str] = Form(None)
 ):
     target_ext = format.lower().strip().lstrip(".")
-    
+    is_raw = (target_ext == "raw")
+
     work_dir = tempfile.mkdtemp(prefix="ffmpeg_")
     input_filename = file.filename or f"input_{uuid.uuid4().hex}"
     input_path = os.path.join(work_dir, f"in_{input_filename}")
@@ -65,7 +117,6 @@ async def convert_media(
             while chunk := await file.read(1024 * 1024):
                 buffer.write(chunk)
 
-        # 入力ストリームの有無を確認
         probe_cmd = [
             "ffprobe", "-v", "error",
             "-select_streams", "v:0",
@@ -78,127 +129,142 @@ async def convert_media(
 
         cmd = ["ffmpeg", "-y", "-threads", "1"]
 
+        # 開始時間 (-ss)
         if start_time and start_time.lower() not in ["none", "null", ""]:
-            cmd.extend(["-ss", str(start_time)])
+            cmd.extend(["-ss", str(start_time).strip()])
 
         cmd.extend(["-i", input_path])
 
+        # 終了時間 (-to)
         if end_time and end_time.lower() not in ["none", "null", ""]:
-            cmd.extend(["-to", str(end_time)])
+            cmd.extend(["-to", str(end_time).strip()])
 
-        video_filters = []
-        if speed and speed.lower() not in ["none", "null", ""] and has_video_stream:
-            try:
-                spd_val = float(speed)
-                if spd_val > 0:
-                    video_filters.append(f"setpts=PTS/{spd_val}")
-            except ValueError:
-                pass
-
-        if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
-            vc_lower = vcodec.lower().strip()
-            if vc_lower in ["h.264", "h264"]:
-                real_vcodec = "libx264"
-            elif vc_lower in ["h.265", "h265", "hevc"]:
-                real_vcodec = "libx265"
-            elif vc_lower in ["h.263", "h263"]:
-                real_vcodec = "h263"
-            elif vc_lower in ["divx"]:
-                real_vcodec = "mpeg4"
-            elif vc_lower in ["mpeg-4", "mpeg4"]:
-                real_vcodec = "mpeg4"
-            elif vc_lower in ["mjpeg"]:
-                real_vcodec = "mjpeg"
-            else:
-                real_vcodec = vcodec
-
-            cmd.extend(["-vcodec", real_vcodec])
-            if vc_lower == "divx":
-                cmd.extend(["-vtag", "DX50"])
-
-            if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
-                cmd.extend(["-pix_fmt", pix_fmt])
-            if aspect and aspect.lower() not in ["none", "null", ""]:
-                cmd.extend(["-aspect", aspect])
-            if resolution and resolution.lower() not in ["none", "null", ""]:
-                cmd.extend(["-s", resolution])
-            if fps and fps.lower() not in ["none", "null", ""]:
-                cmd.extend(["-r", str(fps)])
-            if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
-                cmd.extend(["-b:v", video_bitrate])
-
-            if video_filters:
-                cmd.extend(["-vf", ",".join(video_filters)])
-
-            if target_ext in ["mp4", "m4v", "mov"]:
-                cmd.extend(["-movflags", "+faststart"])
-        else:
-            cmd.append("-vn")
-
-        audio_filters = []
-        if volume and volume.lower() not in ["none", "null", ""]:
-            vol_str = str(volume).strip()
-            if not vol_str.lower().endswith("db"):
-                vol_str += "dB"
-            audio_filters.append(f"volume={vol_str}")
-
+        spd_float: Optional[float] = None
         if speed and speed.lower() not in ["none", "null", ""]:
             try:
-                spd_val = float(speed)
-                if spd_val > 0:
-                    audio_filters.append(f"atempo={spd_val}")
+                val = float(str(speed).strip())
+                if val > 0:
+                    spd_float = val
             except ValueError:
                 pass
 
-        if acodec and acodec.lower() not in ["none", "null", "", "vn"]:
-            ac_lower = acodec.lower().strip()
-            if ac_lower in ["opus"]:
-                real_acodec = "libopus"
-            elif ac_lower in ["ogg", "vorbis"]:
-                real_acodec = "libvorbis"
-            elif ac_lower in ["mp3"]:
-                real_acodec = "libmp3lame"
-            elif ac_lower in ["eac3"]:
-                real_acodec = "eac3"
-            elif ac_lower in ["ac3"]:
-                real_acodec = "ac3"
-            elif ac_lower in ["aac"]:
-                real_acodec = "aac"
-            elif ac_lower in ["amr_nb", "amr-nb"]:
-                real_acodec = "libopencore_amrnb"
-            elif ac_lower in ["amr_wb", "amr-wb"]:
-                real_acodec = "libopencore_amrwb"
-            elif "pcm" in ac_lower or "adpcm" in ac_lower:
-                if "8" in ac_lower:
-                    real_acodec = "pcm_u8"
-                elif "24" in ac_lower:
-                    real_acodec = "pcm_s24le"
-                elif "32" in ac_lower:
-                    real_acodec = "pcm_s32le"
-                elif "adpcm" in ac_lower:
-                    real_acodec = "adpcm_ms"
-                else:
-                    real_acodec = "pcm_s16le"
-            else:
-                real_acodec = acodec
+        # --- RAW変換モード（指定された音声系パラメータのみ反映し、他はサーバー側で互換性優先設定） ---
+        if is_raw:
+            cmd.append("-vn")
 
+            real_acodec = resolve_acodec(acodec, target_ext) or "pcm_s16le"
             cmd.extend(["-acodec", real_acodec])
 
+            # 互換性優先：チャンネル数・サンプルレートはサーバー側で標準互換値（2ch / 44100Hz）を基本とし、指定があれば反映
             if channels and channels.lower() not in ["none", "null", ""]:
-                cmd.extend(["-ac", str(channels)])
+                cmd.extend(["-ac", str(channels).strip()])
+            else:
+                cmd.extend(["-ac", "2"])
+
             if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
-                cmd.extend(["-ar", str(sample_rate)])
+                cmd.extend(["-ar", str(sample_rate).strip()])
+            else:
+                cmd.extend(["-ar", "44100"])
+
+            audio_filters = []
+            if volume and volume.lower() not in ["none", "null", ""]:
+                vol_str = str(volume).strip()
+                if not vol_str.lower().endswith("db"):
+                    vol_str += "dB"
+                audio_filters.append(f"volume={vol_str}")
+
+            if spd_float is not None:
+                audio_filters.extend(build_atempo_filters(spd_float))
 
             if audio_filters:
                 cmd.extend(["-af", ",".join(audio_filters)])
 
             if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
-                cmd.extend(["-b:a", audio_bitrate])
+                cmd.extend(["-b:a", str(audio_bitrate).strip()])
+
+            # RAWストリーム出力フォーマット（-f rawvideo / -f s16le 等を明示してコンテナヘッダ不整合を防止）
+            if real_acodec.startswith("pcm_"):
+                pcm_fmt_map = {
+                    "pcm_s16le": "s16le",
+                    "pcm_s24le": "s24le",
+                    "pcm_s32le": "s32le",
+                    "pcm_u8": "u8",
+                    "pcm_s16be": "s16be",
+                }
+                raw_fmt = pcm_fmt_map.get(real_acodec)
+                if raw_fmt:
+                    cmd.extend(["-f", raw_fmt])
+            else:
+                cmd.extend(["-f", "data"])
+
+        # --- 通常変換モード ---
         else:
-            cmd.append("-an")
+            video_filters = []
+            if spd_float is not None and has_video_stream:
+                video_filters.append(f"setpts=PTS/{spd_float}")
+
+            if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
+                vc_lower = vcodec.lower().strip()
+                if vc_lower in ["h.264", "h264"]:
+                    real_vcodec = "libx264"
+                elif vc_lower in ["h.265", "h265", "hevc"]:
+                    real_vcodec = "libx265"
+                elif vc_lower in ["h.263", "h263"]:
+                    real_vcodec = "h263"
+                elif vc_lower in ["divx", "mpeg-4", "mpeg4"]:
+                    real_vcodec = "mpeg4"
+                elif vc_lower in ["mjpeg"]:
+                    real_vcodec = "mjpeg"
+                else:
+                    real_vcodec = vcodec
+
+                cmd.extend(["-vcodec", real_vcodec])
+                if vc_lower == "divx":
+                    cmd.extend(["-vtag", "DX50"])
+
+                if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-pix_fmt", str(pix_fmt).strip()])
+                if aspect and aspect.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-aspect", str(aspect).strip()])
+                if resolution and resolution.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-s", str(resolution).strip()])
+                if fps and fps.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-r", str(fps).strip()])
+                if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-b:v", str(video_bitrate).strip()])
+                if video_filters:
+                    cmd.extend(["-vf", ",".join(video_filters)])
+                if target_ext in ["mp4", "m4v", "mov"]:
+                    cmd.extend(["-movflags", "+faststart"])
+            else:
+                cmd.append("-vn")
+
+            real_acodec = resolve_acodec(acodec, target_ext)
+            if real_acodec:
+                cmd.extend(["-acodec", real_acodec])
+
+                if channels and channels.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-ac", str(channels).strip()])
+                if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-ar", str(sample_rate).strip()])
+
+                audio_filters = []
+                if volume and volume.lower() not in ["none", "null", ""]:
+                    vol_str = str(volume).strip()
+                    if not vol_str.lower().endswith("db"):
+                        vol_str += "dB"
+                    audio_filters.append(f"volume={vol_str}")
+                if spd_float is not None:
+                    audio_filters.extend(build_atempo_filters(spd_float))
+                if audio_filters:
+                    cmd.extend(["-af", ",".join(audio_filters)])
+
+                if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
+                    cmd.extend(["-b:a", str(audio_bitrate).strip()])
+            else:
+                cmd.append("-an")
 
         cmd.extend(["-threads", "1", output_path])
-
         print(f"実行コマンド: {' '.join(cmd)}")
 
         result = subprocess.run(
@@ -227,7 +293,7 @@ async def convert_media(
             "mp3": "audio/mpeg", "wav": "audio/wav", "aac": "audio/aac",
             "ogg": "audio/ogg", "opus": "audio/opus", "flac": "audio/flac",
             "aiff": "audio/aiff", "ac3": "audio/ac3", "eac3": "audio/eac3",
-            "amr": "audio/amr"
+            "amr": "audio/amr", "raw": "application/octet-stream"
         }
         mime_type = mime_map.get(target_ext, "application/octet-stream")
 
