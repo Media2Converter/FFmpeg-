@@ -4,11 +4,12 @@ import subprocess
 import tempfile
 import uuid
 from typing import Optional
+import numpy as np
 from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg 1-4bit PCM & Full Spec Converter API")
+app = FastAPI(title="FFmpeg + NumPy 1-4bit Bit-Packed PCM Converter API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,10 +30,9 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg 1-4bit PCM Converter Server is running"}
+    return {"status": "ok", "message": "FFmpeg + NumPy 1-4bit PCM Server is running"}
 
 def parse_low_bit_pcm(ac_lower: str) -> Optional[int]:
-    """1〜4bitのPCM指定を検出してビット数 (1〜4) を返す"""
     if "adpcm" in ac_lower:
         return None
     normalized = ac_lower.replace("_", " ").replace("-", " ")
@@ -42,7 +42,6 @@ def parse_low_bit_pcm(ac_lower: str) -> Optional[int]:
         return None
     for b in (1, 2, 3, 4):
         if f"{b}bit" in ac_lower.replace(" ", "") or f"{b}" in tokens:
-            # 16/24/32/8bitとの誤判定を防ぐ
             if b == 1 and ("16" in ac_lower or "32" in ac_lower):
                 continue
             if b == 2 and "24" in ac_lower:
@@ -51,7 +50,6 @@ def parse_low_bit_pcm(ac_lower: str) -> Optional[int]:
     return None
 
 def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str], Optional[int]]:
-    """(FFmpegエンコーダ名, 1〜4bit量子化ビット数) を返す"""
     if not acodec or acodec.lower() in ["none", "null", ""]:
         if target_ext == "raw":
             return "pcm_s16le", None
@@ -94,16 +92,6 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
 
     return acodec, None
 
-def build_low_bit_quantize_filters(bits: int) -> list[str]:
-    """1〜4bit量子化フィルターを生成（8bit基準から 2^(8-bits) ステップへ量子化）"""
-    shift = 8 - bits
-    scale = 1 << shift
-    return [
-        "aresample=dither_method=none:osf=u8",
-        f"volume=1/{scale}:fixed",
-        f"volume={scale}:fixed",
-    ]
-
 def build_atempo_filters(speed_val: float) -> list[str]:
     filters = []
     rem = speed_val
@@ -115,6 +103,65 @@ def build_atempo_filters(speed_val: float) -> list[str]:
         rem /= 0.5
     filters.append(f"atempo={rem:.6g}")
     return filters
+
+def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
+    """
+    u8音声データを 1〜4bit に量子化する。
+    pack_bits=True の場合、1バイトに複数サンプルを詰め込みサイズを 1/8〜1/2 に圧縮する。
+    pack_bits=False の場合、WAV等での再生互換のため 8bit コンテナ内に量子化波形を保持する。
+    """
+    samples = np.frombuffer(u8_bytes, dtype=np.uint8)
+    levels = (1 << bits) - 1  # 1bit:1, 2bit:3, 3bit:7, 4bit:15
+    # 0..255 を 0..levels に均等量子化
+    quantized = np.round((samples.astype(np.float32) / 255.0) * levels).astype(np.uint8)
+
+    if not pack_bits:
+        # 再生用コンテナ向けに 0..255 スケールへ戻す（ステップ数は 2^bits のまま）
+        scaled = np.round((quantized.astype(np.float32) / levels) * 255.0).astype(np.uint8)
+        return scaled.tobytes()
+
+    # ビットパッキング（実際にファイルサイズを削減）
+    if bits == 4:
+        # 2サンプル -> 1バイト (上位4bit, 下位4bit)
+        if len(quantized) % 2 != 0:
+            quantized = np.append(quantized, 0)
+        packed = (quantized[0::2] << 4) | (quantized[1::2] & 0x0F)
+        return packed.astype(np.uint8).tobytes()
+
+    elif bits == 2:
+        # 4サンプル -> 1バイト
+        pad = (-len(quantized)) % 4
+        if pad:
+            quantized = np.pad(quantized, (0, pad))
+        packed = (
+            (quantized[0::4] << 6)
+            | ((quantized[1::4] & 0x03) << 4)
+            | ((quantized[2::4] & 0x03) << 2)
+            | (quantized[3::4] & 0x03)
+        )
+        return packed.astype(np.uint8).tobytes()
+
+    elif bits == 1:
+        # 8サンプル -> 1バイト (np.packbits)
+        return np.packbits(quantized).tobytes()
+
+    elif bits == 3:
+        # 3bit単位で連続ビットストリームにパッキング（サイズ 3/8）
+        out = bytearray()
+        bit_buf = 0
+        bit_count = 0
+        for val in quantized.tolist():
+            bit_buf = (bit_buf << 3) | (val & 0x07)
+            bit_count += 3
+            while bit_count >= 8:
+                bit_count -= 8
+                out.append((bit_buf >> bit_count) & 0xFF)
+                bit_buf &= (1 << bit_count) - 1
+        if bit_count > 0:
+            out.append((bit_buf << (8 - bit_count)) & 0xFF)
+        return bytes(out)
+
+    return samples.tobytes()
 
 @app.post("/convert")
 async def convert_media(
@@ -151,136 +198,122 @@ async def convert_media(
             while chunk := await file.read(1024 * 1024):
                 buffer.write(chunk)
 
-        probe_cmd = [
-            "ffprobe", "-v", "error",
-            "-select_streams", "v:0",
-            "-show_entries", "stream=codec_type",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            input_path
-        ]
-        probe_res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        has_video_stream = bool(probe_res.stdout.strip())
+        real_acodec, low_bits = resolve_acodec(acodec, target_ext)
 
-        cmd = ["ffmpeg", "-y", "-threads", "1"]
+        # --- 1〜4bit PCM 専用パイプライン（NumPy 量子化＋ビットパッキング） ---
+        if low_bits is not None:
+            temp_u8_path = os.path.join(work_dir, "temp_u8.raw")
+            cmd = ["ffmpeg", "-y", "-threads", "1"]
 
-        if start_time and start_time.lower() not in ["none", "null", ""]:
-            cmd.extend(["-ss", str(start_time).strip()])
+            if start_time and start_time.lower() not in ["none", "null", ""]:
+                cmd.extend(["-ss", str(start_time).strip()])
 
-        cmd.extend(["-i", input_path])
+            cmd.extend(["-i", input_path])
 
-        if end_time and end_time.lower() not in ["none", "null", ""]:
-            cmd.extend(["-to", str(end_time).strip()])
+            if end_time and end_time.lower() not in ["none", "null", ""]:
+                cmd.extend(["-to", str(end_time).strip()])
 
-        spd_float: Optional[float] = None
-        if speed and speed.lower() not in ["none", "null", ""]:
-            try:
-                val = float(str(speed).strip())
-                if val > 0:
-                    spd_float = val
-            except ValueError:
-                pass
+            cmd.extend(["-vn", "-acodec", "pcm_u8"])
 
-        # --- RAW変換モード ---
-        if is_raw:
-            cmd.append("-vn")
+            # チャンネル数・サンプルレート（RAW時は互換性優先で未指定なら 1ch または 2ch / 44100Hz）
+            ch_val = str(channels).strip() if (channels and channels.lower() not in ["none", "null", ""]) else "2"
+            sr_val = str(sample_rate).strip() if (sample_rate and sample_rate.lower() not in ["none", "null", ""]) else "44100"
+            cmd.extend(["-ac", ch_val, "-ar", sr_val])
 
-            real_acodec, low_bits = resolve_acodec(acodec, target_ext)
-            real_acodec = real_acodec or "pcm_s16le"
-            cmd.extend(["-acodec", real_acodec])
-
-            if channels and channels.lower() not in ["none", "null", ""]:
-                cmd.extend(["-ac", str(channels).strip()])
-            else:
-                cmd.extend(["-ac", "2"])
-
-            if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
-                cmd.extend(["-ar", str(sample_rate).strip()])
-            else:
-                cmd.extend(["-ar", "44100"])
-
-            audio_filters = []
+            audio_filters = ["aresample=dither_method=none"]
             if volume and volume.lower() not in ["none", "null", ""]:
                 vol_str = str(volume).strip()
                 if not vol_str.lower().endswith("db"):
                     vol_str += "dB"
                 audio_filters.append(f"volume={vol_str}")
 
-            if spd_float is not None:
-                audio_filters.extend(build_atempo_filters(spd_float))
+            if speed and speed.lower() not in ["none", "null", ""]:
+                try:
+                    spd_val = float(str(speed).strip())
+                    if spd_val > 0:
+                        audio_filters.extend(build_atempo_filters(spd_val))
+                except ValueError:
+                    pass
 
-            if low_bits is not None:
-                audio_filters.extend(build_low_bit_quantize_filters(low_bits))
+            cmd.extend(["-af", ",".join(audio_filters), "-f", "u8", temp_u8_path])
+            print(f"実行コマンド(1-4bit前処理): {' '.join(cmd)}")
 
-            if audio_filters:
-                cmd.extend(["-af", ",".join(audio_filters)])
+            res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+            if res.returncode != 0 or not os.path.exists(temp_u8_path):
+                cleanup_dir(work_dir)
+                raise HTTPException(status_code=500, detail=f"FFmpeg前処理エラー: {res.stderr[-1000:]}")
 
-            if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
-                cmd.extend(["-b:a", str(audio_bitrate).strip()])
+            with open(temp_u8_path, "rb") as f:
+                raw_u8 = f.read()
 
-            if real_acodec.startswith("pcm_"):
-                pcm_fmt_map = {
-                    "pcm_s16le": "s16le",
-                    "pcm_s24le": "s24le",
-                    "pcm_s32le": "s32le",
-                    "pcm_u8": "u8",
-                    "pcm_s16be": "s16be",
-                }
-                raw_fmt = pcm_fmt_map.get(real_acodec)
-                if raw_fmt:
-                    cmd.extend(["-f", raw_fmt])
+            # RAW出力時は実際に1〜4bitにビットパッキングしてサイズを最小化
+            processed_bytes = quantize_and_pack_low_bit(raw_u8, low_bits, pack_bits=is_raw)
+
+            if is_raw:
+                with open(output_path, "wb") as f:
+                    f.write(processed_bytes)
             else:
-                cmd.extend(["-f", "data"])
+                # WAV/AIFF等のコンテナ出力時は再生可能なヘッダを付与
+                packed_u8_path = os.path.join(work_dir, "quantized_u8.raw")
+                with open(packed_u8_path, "wb") as f:
+                    f.write(processed_bytes)
+                wrap_cmd = [
+                    "ffmpeg", "-y", "-threads", "1",
+                    "-f", "u8", "-ar", sr_val, "-ac", ch_val,
+                    "-i", packed_u8_path,
+                    "-acodec", "pcm_u8",
+                    output_path
+                ]
+                wrap_res = subprocess.run(wrap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+                if wrap_res.returncode != 0 or not os.path.exists(output_path):
+                    cleanup_dir(work_dir)
+                    raise HTTPException(status_code=500, detail=f"FFmpegコンテナ出力エラー: {wrap_res.stderr[-1000:]}")
 
-        # --- 通常変換モード ---
+        # --- 通常のFFmpeg変換パイプライン ---
         else:
-            video_filters = []
-            if spd_float is not None and has_video_stream:
-                video_filters.append(f"setpts=PTS/{spd_float}")
+            probe_cmd = [
+                "ffprobe", "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=codec_type",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                input_path
+            ]
+            probe_res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            has_video_stream = bool(probe_res.stdout.strip())
 
-            if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
-                vc_lower = vcodec.lower().strip()
-                if vc_lower in ["h.264", "h264"]:
-                    real_vcodec = "libx264"
-                elif vc_lower in ["h.265", "h265", "hevc"]:
-                    real_vcodec = "libx265"
-                elif vc_lower in ["h.263", "h263"]:
-                    real_vcodec = "h263"
-                elif vc_lower in ["divx", "mpeg-4", "mpeg4"]:
-                    real_vcodec = "mpeg4"
-                elif vc_lower in ["mjpeg"]:
-                    real_vcodec = "mjpeg"
-                else:
-                    real_vcodec = vcodec
+            cmd = ["ffmpeg", "-y", "-threads", "1"]
 
-                cmd.extend(["-vcodec", real_vcodec])
-                if vc_lower == "divx":
-                    cmd.extend(["-vtag", "DX50"])
+            if start_time and start_time.lower() not in ["none", "null", ""]:
+                cmd.extend(["-ss", str(start_time).strip()])
 
-                if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
-                    cmd.extend(["-pix_fmt", str(pix_fmt).strip()])
-                if aspect and aspect.lower() not in ["none", "null", ""]:
-                    cmd.extend(["-aspect", str(aspect).strip()])
-                if resolution and resolution.lower() not in ["none", "null", ""]:
-                    cmd.extend(["-s", str(resolution).strip()])
-                if fps and fps.lower() not in ["none", "null", ""]:
-                    cmd.extend(["-r", str(fps).strip()])
-                if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
-                    cmd.extend(["-b:v", str(video_bitrate).strip()])
-                if video_filters:
-                    cmd.extend(["-vf", ",".join(video_filters)])
-                if target_ext in ["mp4", "m4v", "mov"]:
-                    cmd.extend(["-movflags", "+faststart"])
-            else:
+            cmd.extend(["-i", input_path])
+
+            if end_time and end_time.lower() not in ["none", "null", ""]:
+                cmd.extend(["-to", str(end_time).strip()])
+
+            spd_float: Optional[float] = None
+            if speed and speed.lower() not in ["none", "null", ""]:
+                try:
+                    val = float(str(speed).strip())
+                    if val > 0:
+                        spd_float = val
+                except ValueError:
+                    pass
+
+            if is_raw:
                 cmd.append("-vn")
-
-            real_acodec, low_bits = resolve_acodec(acodec, target_ext)
-            if real_acodec:
-                cmd.extend(["-acodec", real_acodec])
+                ac_out = real_acodec or "pcm_s16le"
+                cmd.extend(["-acodec", ac_out])
 
                 if channels and channels.lower() not in ["none", "null", ""]:
                     cmd.extend(["-ac", str(channels).strip()])
+                else:
+                    cmd.extend(["-ac", "2"])
+
                 if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
                     cmd.extend(["-ar", str(sample_rate).strip()])
+                else:
+                    cmd.extend(["-ar", "44100"])
 
                 audio_filters = []
                 if volume and volume.lower() not in ["none", "null", ""]:
@@ -290,35 +323,94 @@ async def convert_media(
                     audio_filters.append(f"volume={vol_str}")
                 if spd_float is not None:
                     audio_filters.extend(build_atempo_filters(spd_float))
-                if low_bits is not None:
-                    audio_filters.extend(build_low_bit_quantize_filters(low_bits))
                 if audio_filters:
                     cmd.extend(["-af", ",".join(audio_filters)])
 
                 if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
                     cmd.extend(["-b:a", str(audio_bitrate).strip()])
+
+                pcm_fmt_map = {
+                    "pcm_s16le": "s16le",
+                    "pcm_s24le": "s24le",
+                    "pcm_s32le": "s32le",
+                    "pcm_u8": "u8",
+                    "pcm_s16be": "s16be",
+                }
+                raw_fmt = pcm_fmt_map.get(ac_out)
+                cmd.extend(["-f", raw_fmt if raw_fmt else "data"])
             else:
-                cmd.append("-an")
+                video_filters = []
+                if spd_float is not None and has_video_stream:
+                    video_filters.append(f"setpts=PTS/{spd_float}")
 
-        cmd.extend(["-threads", "1", output_path])
-        print(f"実行コマンド: {' '.join(cmd)}")
+                if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
+                    vc_lower = vcodec.lower().strip()
+                    if vc_lower in ["h.264", "h264"]:
+                        real_vcodec = "libx264"
+                    elif vc_lower in ["h.265", "h265", "hevc"]:
+                        real_vcodec = "libx265"
+                    elif vc_lower in ["h.263", "h263"]:
+                        real_vcodec = "h263"
+                    elif vc_lower in ["divx", "mpeg-4", "mpeg4"]:
+                        real_vcodec = "mpeg4"
+                    elif vc_lower in ["mjpeg"]:
+                        real_vcodec = "mjpeg"
+                    else:
+                        real_vcodec = vcodec
 
-        result = subprocess.run(
-            cmd,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            timeout=300
-        )
+                    cmd.extend(["-vcodec", real_vcodec])
+                    if vc_lower == "divx":
+                        cmd.extend(["-vtag", "DX50"])
 
-        if result.returncode != 0 or not os.path.exists(output_path):
-            error_msg = result.stderr.strip()
-            print(f"FFmpegエラー詳細:\n{error_msg}")
-            cleanup_dir(work_dir)
-            raise HTTPException(
-                status_code=500,
-                detail=f"FFmpegエラー: {error_msg[-1000:]}"
-            )
+                    if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-pix_fmt", str(pix_fmt).strip()])
+                    if aspect and aspect.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-aspect", str(aspect).strip()])
+                    if resolution and resolution.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-s", str(resolution).strip()])
+                    if fps and fps.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-r", str(fps).strip()])
+                    if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-b:v", str(video_bitrate).strip()])
+                    if video_filters:
+                        cmd.extend(["-vf", ",".join(video_filters)])
+                    if target_ext in ["mp4", "m4v", "mov"]:
+                        cmd.extend(["-movflags", "+faststart"])
+                else:
+                    cmd.append("-vn")
+
+                if real_acodec:
+                    cmd.extend(["-acodec", real_acodec])
+                    if channels and channels.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-ac", str(channels).strip()])
+                    if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-ar", str(sample_rate).strip()])
+
+                    audio_filters = []
+                    if volume and volume.lower() not in ["none", "null", ""]:
+                        vol_str = str(volume).strip()
+                        if not vol_str.lower().endswith("db"):
+                            vol_str += "dB"
+                        audio_filters.append(f"volume={vol_str}")
+                    if spd_float is not None:
+                        audio_filters.extend(build_atempo_filters(spd_float))
+                    if audio_filters:
+                        cmd.extend(["-af", ",".join(audio_filters)])
+
+                    if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
+                        cmd.extend(["-b:a", str(audio_bitrate).strip()])
+                else:
+                    cmd.append("-an")
+
+            cmd.extend(["-threads", "1", output_path])
+            print(f"実行コマンド: {' '.join(cmd)}")
+
+            result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+            if result.returncode != 0 or not os.path.exists(output_path):
+                error_msg = result.stderr.strip()
+                print(f"FFmpegエラー詳細:\n{error_msg}")
+                cleanup_dir(work_dir)
+                raise HTTPException(status_code=500, detail=f"FFmpegエラー: {error_msg[-1000:]}")
 
         background_tasks.add_task(cleanup_dir, work_dir)
 
