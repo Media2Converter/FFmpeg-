@@ -8,7 +8,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg RAW-Compatible Converter API")
+app = FastAPI(title="FFmpeg 1-4bit PCM & Full Spec Converter API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -29,48 +29,82 @@ def cleanup_dir(dir_path: str):
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg RAW-Compatible Server is running"}
+    return {"status": "ok", "message": "FFmpeg 1-4bit PCM Converter Server is running"}
 
-def resolve_acodec(acodec: Optional[str], target_ext: str) -> Optional[str]:
+def parse_low_bit_pcm(ac_lower: str) -> Optional[int]:
+    """1〜4bitのPCM指定を検出してビット数 (1〜4) を返す"""
+    if "adpcm" in ac_lower:
+        return None
+    normalized = ac_lower.replace("_", " ").replace("-", " ")
+    tokens = normalized.split()
+    has_pcm = "pcm" in tokens or "bit" in ac_lower
+    if not has_pcm:
+        return None
+    for b in (1, 2, 3, 4):
+        if f"{b}bit" in ac_lower.replace(" ", "") or f"{b}" in tokens:
+            # 16/24/32/8bitとの誤判定を防ぐ
+            if b == 1 and ("16" in ac_lower or "32" in ac_lower):
+                continue
+            if b == 2 and "24" in ac_lower:
+                continue
+            return b
+    return None
+
+def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str], Optional[int]]:
+    """(FFmpegエンコーダ名, 1〜4bit量子化ビット数) を返す"""
     if not acodec or acodec.lower() in ["none", "null", ""]:
         if target_ext == "raw":
-            return "pcm_s16le"
-        return None
+            return "pcm_s16le", None
+        return None, None
     if acodec.lower() == "vn":
-        return None
+        return None, None
 
     ac_lower = acodec.lower().strip()
+    low_bits = parse_low_bit_pcm(ac_lower)
+    if low_bits is not None:
+        return "pcm_u8", low_bits
+
     if ac_lower in ["opus"]:
-        return "libopus"
+        return "libopus", None
     elif ac_lower in ["ogg", "vorbis"]:
-        return "libvorbis"
+        return "libvorbis", None
     elif ac_lower in ["mp3"]:
-        return "libmp3lame"
+        return "libmp3lame", None
     elif ac_lower in ["eac3"]:
-        return "eac3"
+        return "eac3", None
     elif ac_lower in ["ac3"]:
-        return "ac3"
+        return "ac3", None
     elif ac_lower in ["aac"]:
-        return "aac"
+        return "aac", None
     elif ac_lower in ["amr_nb", "amr-nb"]:
-        return "libopencore_amrnb"
+        return "libopencore_amrnb", None
     elif ac_lower in ["amr_wb", "amr-wb"]:
-        return "libopencore_amrwb"
-    elif "pcm" in ac_lower or "adpcm" in ac_lower:
+        return "libopencore_amrwb", None
+    elif "adpcm" in ac_lower:
+        return "adpcm_ms", None
+    elif "pcm" in ac_lower:
         if "8" in ac_lower:
-            return "pcm_u8"
+            return "pcm_u8", None
         elif "24" in ac_lower:
-            return "pcm_s24le"
+            return "pcm_s24le", None
         elif "32" in ac_lower:
-            return "pcm_s32le"
-        elif "adpcm" in ac_lower:
-            return "adpcm_ms"
+            return "pcm_s32le", None
         else:
-            return "pcm_s16le"
-    return acodec
+            return "pcm_s16le", None
+
+    return acodec, None
+
+def build_low_bit_quantize_filters(bits: int) -> list[str]:
+    """1〜4bit量子化フィルターを生成（8bit基準から 2^(8-bits) ステップへ量子化）"""
+    shift = 8 - bits
+    scale = 1 << shift
+    return [
+        "aresample=dither_method=none:osf=u8",
+        f"volume=1/{scale}:fixed",
+        f"volume={scale}:fixed",
+    ]
 
 def build_atempo_filters(speed_val: float) -> list[str]:
-    # atempoは0.5〜2.0の範囲で指定する必要があるため分割して連結
     filters = []
     rem = speed_val
     while rem > 2.0:
@@ -129,13 +163,11 @@ async def convert_media(
 
         cmd = ["ffmpeg", "-y", "-threads", "1"]
 
-        # 開始時間 (-ss)
         if start_time and start_time.lower() not in ["none", "null", ""]:
             cmd.extend(["-ss", str(start_time).strip()])
 
         cmd.extend(["-i", input_path])
 
-        # 終了時間 (-to)
         if end_time and end_time.lower() not in ["none", "null", ""]:
             cmd.extend(["-to", str(end_time).strip()])
 
@@ -148,14 +180,14 @@ async def convert_media(
             except ValueError:
                 pass
 
-        # --- RAW変換モード（指定された音声系パラメータのみ反映し、他はサーバー側で互換性優先設定） ---
+        # --- RAW変換モード ---
         if is_raw:
             cmd.append("-vn")
 
-            real_acodec = resolve_acodec(acodec, target_ext) or "pcm_s16le"
+            real_acodec, low_bits = resolve_acodec(acodec, target_ext)
+            real_acodec = real_acodec or "pcm_s16le"
             cmd.extend(["-acodec", real_acodec])
 
-            # 互換性優先：チャンネル数・サンプルレートはサーバー側で標準互換値（2ch / 44100Hz）を基本とし、指定があれば反映
             if channels and channels.lower() not in ["none", "null", ""]:
                 cmd.extend(["-ac", str(channels).strip()])
             else:
@@ -176,13 +208,15 @@ async def convert_media(
             if spd_float is not None:
                 audio_filters.extend(build_atempo_filters(spd_float))
 
+            if low_bits is not None:
+                audio_filters.extend(build_low_bit_quantize_filters(low_bits))
+
             if audio_filters:
                 cmd.extend(["-af", ",".join(audio_filters)])
 
             if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
                 cmd.extend(["-b:a", str(audio_bitrate).strip()])
 
-            # RAWストリーム出力フォーマット（-f rawvideo / -f s16le 等を明示してコンテナヘッダ不整合を防止）
             if real_acodec.startswith("pcm_"):
                 pcm_fmt_map = {
                     "pcm_s16le": "s16le",
@@ -239,7 +273,7 @@ async def convert_media(
             else:
                 cmd.append("-vn")
 
-            real_acodec = resolve_acodec(acodec, target_ext)
+            real_acodec, low_bits = resolve_acodec(acodec, target_ext)
             if real_acodec:
                 cmd.extend(["-acodec", real_acodec])
 
@@ -256,6 +290,8 @@ async def convert_media(
                     audio_filters.append(f"volume={vol_str}")
                 if spd_float is not None:
                     audio_filters.extend(build_atempo_filters(spd_float))
+                if low_bits is not None:
+                    audio_filters.extend(build_low_bit_quantize_filters(low_bits))
                 if audio_filters:
                     cmd.extend(["-af", ",".join(audio_filters)])
 
