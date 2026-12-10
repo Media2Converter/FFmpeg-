@@ -28,6 +28,24 @@ app.add_middleware(
 def cleanup_dir(dir_path: str):
     shutil.rmtree(dir_path, ignore_errors=True)
 
+def extract_ffmpeg_error(stderr_text: str) -> str:
+    if not stderr_text:
+        return "FFmpegからエラー出力がありませんでした。"
+    keywords = (
+        "error", "invalid", "unknown", "unable", "failed",
+        "not found", "could not", "unsupported", "must be", "does not"
+    )
+    matched_lines = []
+    for line in stderr_text.splitlines():
+        s = line.strip()
+        if not s or s.startswith("--enable-") or s.startswith("libav"):
+            continue
+        if any(k in s.lower() for k in keywords):
+            matched_lines.append(s)
+    if matched_lines:
+        return "\n".join(matched_lines[-15:])
+    return stderr_text.strip()[-1000:]
+
 @app.get("/")
 def health_check():
     return {"status": "ok", "message": "FFmpeg + NumPy 1-4bit PCM Server is running"}
@@ -74,9 +92,9 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
         return "ac3", None
     elif ac_lower in ["aac"]:
         return "aac", None
-    elif ac_lower in ["amr_nb", "amr-nb"]:
+    elif ac_lower in ["amr_nb", "amr-nb", "amrnb"]:
         return "libopencore_amrnb", None
-    elif ac_lower in ["amr_wb", "amr-wb"]:
+    elif ac_lower in ["amr_wb", "amr-wb", "amrwb"]:
         return "libopencore_amrwb", None
     elif "adpcm" in ac_lower:
         return "adpcm_ms", None
@@ -105,31 +123,21 @@ def build_atempo_filters(speed_val: float) -> list[str]:
     return filters
 
 def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
-    """
-    u8音声データを 1〜4bit に量子化する。
-    pack_bits=True の場合、1バイトに複数サンプルを詰め込みサイズを 1/8〜1/2 に圧縮する。
-    pack_bits=False の場合、WAV等での再生互換のため 8bit コンテナ内に量子化波形を保持する。
-    """
     samples = np.frombuffer(u8_bytes, dtype=np.uint8)
-    levels = (1 << bits) - 1  # 1bit:1, 2bit:3, 3bit:7, 4bit:15
-    # 0..255 を 0..levels に均等量子化
+    levels = (1 << bits) - 1
     quantized = np.round((samples.astype(np.float32) / 255.0) * levels).astype(np.uint8)
 
     if not pack_bits:
-        # 再生用コンテナ向けに 0..255 スケールへ戻す（ステップ数は 2^bits のまま）
         scaled = np.round((quantized.astype(np.float32) / levels) * 255.0).astype(np.uint8)
         return scaled.tobytes()
 
-    # ビットパッキング（実際にファイルサイズを削減）
     if bits == 4:
-        # 2サンプル -> 1バイト (上位4bit, 下位4bit)
         if len(quantized) % 2 != 0:
             quantized = np.append(quantized, 0)
         packed = (quantized[0::2] << 4) | (quantized[1::2] & 0x0F)
         return packed.astype(np.uint8).tobytes()
 
     elif bits == 2:
-        # 4サンプル -> 1バイト
         pad = (-len(quantized)) % 4
         if pad:
             quantized = np.pad(quantized, (0, pad))
@@ -142,11 +150,9 @@ def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> by
         return packed.astype(np.uint8).tobytes()
 
     elif bits == 1:
-        # 8サンプル -> 1バイト (np.packbits)
         return np.packbits(quantized).tobytes()
 
     elif bits == 3:
-        # 3bit単位で連続ビットストリームにパッキング（サイズ 3/8）
         out = bytearray()
         bit_buf = 0
         bit_count = 0
@@ -200,7 +206,7 @@ async def convert_media(
 
         real_acodec, low_bits = resolve_acodec(acodec, target_ext)
 
-        # --- 1〜4bit PCM 専用パイプライン（NumPy 量子化＋ビットパッキング） ---
+        # --- 1〜4bit PCM 専用パイプライン ---
         if low_bits is not None:
             temp_u8_path = os.path.join(work_dir, "temp_u8.raw")
             cmd = ["ffmpeg", "-y", "-threads", "1"]
@@ -215,7 +221,6 @@ async def convert_media(
 
             cmd.extend(["-vn", "-acodec", "pcm_u8"])
 
-            # チャンネル数・サンプルレート（RAW時は互換性優先で未指定なら 1ch または 2ch / 44100Hz）
             ch_val = str(channels).strip() if (channels and channels.lower() not in ["none", "null", ""]) else "2"
             sr_val = str(sample_rate).strip() if (sample_rate and sample_rate.lower() not in ["none", "null", ""]) else "44100"
             cmd.extend(["-ac", ch_val, "-ar", sr_val])
@@ -240,20 +245,20 @@ async def convert_media(
 
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
             if res.returncode != 0 or not os.path.exists(temp_u8_path):
+                err_detail = extract_ffmpeg_error(res.stderr)
+                print(f"FFmpeg前処理エラー:\n{res.stderr}")
                 cleanup_dir(work_dir)
-                raise HTTPException(status_code=500, detail=f"FFmpeg前処理エラー: {res.stderr[-1000:]}")
+                raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
             with open(temp_u8_path, "rb") as f:
                 raw_u8 = f.read()
 
-            # RAW出力時は実際に1〜4bitにビットパッキングしてサイズを最小化
             processed_bytes = quantize_and_pack_low_bit(raw_u8, low_bits, pack_bits=is_raw)
 
             if is_raw:
                 with open(output_path, "wb") as f:
                     f.write(processed_bytes)
             else:
-                # WAV/AIFF等のコンテナ出力時は再生可能なヘッダを付与
                 packed_u8_path = os.path.join(work_dir, "quantized_u8.raw")
                 with open(packed_u8_path, "wb") as f:
                     f.write(processed_bytes)
@@ -266,8 +271,10 @@ async def convert_media(
                 ]
                 wrap_res = subprocess.run(wrap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
                 if wrap_res.returncode != 0 or not os.path.exists(output_path):
+                    err_detail = extract_ffmpeg_error(wrap_res.stderr)
+                    print(f"FFmpegコンテナ出力エラー:\n{wrap_res.stderr}")
                     cleanup_dir(work_dir)
-                    raise HTTPException(status_code=500, detail=f"FFmpegコンテナ出力エラー: {wrap_res.stderr[-1000:]}")
+                    raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
         # --- 通常のFFmpeg変換パイプライン ---
         else:
@@ -407,10 +414,10 @@ async def convert_media(
 
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
             if result.returncode != 0 or not os.path.exists(output_path):
-                error_msg = result.stderr.strip()
-                print(f"FFmpegエラー詳細:\n{error_msg}")
+                err_detail = extract_ffmpeg_error(result.stderr)
+                print(f"FFmpegエラー詳細:\n{result.stderr}")
                 cleanup_dir(work_dir)
-                raise HTTPException(status_code=500, detail=f"FFmpegエラー: {error_msg[-1000:]}")
+                raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
         background_tasks.add_task(cleanup_dir, work_dir)
 
