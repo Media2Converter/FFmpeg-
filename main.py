@@ -100,6 +100,8 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
     if is_empty_param(acodec):
         if target_ext == "raw":
             return "pcm_s16le", None
+        if target_ext == "wav":
+            return "pcm_s16le", None
         return None, None
     if str(acodec).strip().lower() == "vn":
         return None, None
@@ -107,7 +109,7 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
     ac_lower = str(acodec).lower().strip()
     low_bits = parse_low_bit_pcm(ac_lower)
     if low_bits is not None:
-        return "pcm_u8", low_bits
+        return "pcm_s16le", low_bits
 
     if ac_lower in ["opus"]:
         return "libopus", None
@@ -165,17 +167,40 @@ def build_audio_filters(volume: Optional[str], speed_val: Optional[float]) -> li
     return filters
 
 
-def quantize_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
-    samples = np.frombuffer(u8_bytes, dtype=np.uint8)
+def quantize_s16le_low_bit(s16_bytes: bytes, bits: int) -> bytes:
+    """
+    16bit符号付きPCM (s16le) を 1〜4bit 相当（2〜16階調、中心0対称）に量子化し、
+    再生互換性の高い s16le バイト列として返す。
+    """
+    samples = np.frombuffer(s16_bytes, dtype="<i2")
     if samples.size == 0:
         return b""
 
-    levels = (1 << bits) - 1
-    quantized = np.round((samples.astype(np.float32) / 255.0) * levels).astype(np.uint8)
+    # [-1.0, 1.0] に正規化
+    norm = np.clip(samples.astype(np.float32) / 32768.0, -1.0, 0.9999695)
+    levels = (1 << bits) - 1  # 1bit:1, 2bit:3, 3bit:7, 4bit:15
 
-    if not pack_bits:
-        scaled = np.round((quantized.astype(np.float32) / levels) * 255.0).astype(np.uint8)
-        return scaled.tobytes()
+    # [0, 1] -> [0, levels] に量子化して [-1.0, 1.0] へ戻す
+    u01 = (norm + 1.0) * 0.5
+    q = np.round(u01 * levels)
+    reconstructed = (q / levels) * 2.0 - 1.0
+
+    out_s16 = np.clip(np.round(reconstructed * 32767.0), -32768, 32767).astype("<i2")
+    return out_s16.tobytes()
+
+
+def pack_s16le_low_bit_raw(s16_bytes: bytes, bits: int) -> bytes:
+    """
+    RAW出力用に 1〜4bit に量子化してビットパッキングする（サイズを 1/8〜1/2 に削減）。
+    """
+    samples = np.frombuffer(s16_bytes, dtype="<i2")
+    if samples.size == 0:
+        return b""
+
+    norm = np.clip(samples.astype(np.float32) / 32768.0, -1.0, 0.9999695)
+    levels = (1 << bits) - 1
+    u01 = (norm + 1.0) * 0.5
+    quantized = np.clip(np.round(u01 * levels), 0, levels).astype(np.uint8)
 
     if bits == 4:
         if len(quantized) % 2 != 0:
@@ -213,7 +238,7 @@ def quantize_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
             out.append((bit_buf << (8 - bit_count)) & 0xFF)
         return bytes(out)
 
-    return samples.tobytes()
+    return quantized.tobytes()
 
 
 def append_time_args_before_input(cmd: list[str], start_sec: Optional[float]):
@@ -278,61 +303,62 @@ async def convert_media(
 
         # --- 1〜4bit PCM 専用パイプライン ---
         if low_bits is not None:
-            temp_u8_path = os.path.join(work_dir, "temp_u8.raw")
+            temp_s16_path = os.path.join(work_dir, "temp_s16.raw")
             cmd = ["ffmpeg", "-y", "-threads", "1"]
             append_time_args_before_input(cmd, start_sec)
             cmd.extend(["-i", input_path])
             append_end_time_after_input(cmd, start_sec, end_sec)
 
-            ch_val = str(channels).strip() if not is_empty_param(channels) else "1"
+            ch_val = str(channels).strip() if not is_empty_param(channels) else "2"
             sr_val = str(sample_rate).strip() if not is_empty_param(sample_rate) else "44100"
 
             audio_filters = build_audio_filters(volume, spd_float)
-            audio_filters.append("aformat=sample_fmts=u8")
+            audio_filters.append("aformat=sample_fmts=s16")
 
             cmd.extend([
                 "-vn",
                 "-ac", ch_val,
                 "-ar", sr_val,
                 "-af", ",".join(audio_filters),
-                "-f", "u8",
-                temp_u8_path
+                "-f", "s16le",
+                temp_s16_path
             ])
             print(f"実行コマンド(1-4bit前処理): {' '.join(cmd)}")
 
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
-            if res.returncode != 0 or not os.path.exists(temp_u8_path):
+            if res.returncode != 0 or not os.path.exists(temp_s16_path):
                 err_detail = extract_ffmpeg_error(res.stderr)
                 print(f"FFmpeg前処理エラー:\n{res.stderr}")
                 cleanup_dir(work_dir)
                 raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
-            with open(temp_u8_path, "rb") as f:
-                raw_u8 = f.read()
+            with open(temp_s16_path, "rb") as f:
+                raw_s16 = f.read()
 
-            if len(raw_u8) == 0:
+            if len(raw_s16) == 0:
                 cleanup_dir(work_dir)
                 raise HTTPException(status_code=400, detail="変換対象の音声データが空です（開始・終了時間の指定を確認してください）。")
 
             if is_raw:
-                processed_bytes = quantize_low_bit(raw_u8, low_bits, pack_bits=True)
+                packed_bytes = pack_s16le_low_bit_raw(raw_s16, low_bits)
                 with open(output_path, "wb") as f:
-                    f.write(processed_bytes)
+                    f.write(packed_bytes)
             else:
-                quantized_u8 = quantize_low_bit(raw_u8, low_bits, pack_bits=False)
-                quantized_u8_path = os.path.join(work_dir, "quantized_u8.raw")
-                with open(quantized_u8_path, "wb") as f:
-                    f.write(quantized_u8)
+                quantized_s16 = quantize_s16le_low_bit(raw_s16, low_bits)
+                quantized_s16_path = os.path.join(work_dir, "quantized_s16.raw")
+                with open(quantized_s16_path, "wb") as f:
+                    f.write(quantized_s16)
 
                 out_ext = target_ext if target_ext in ["wav", "aiff", "aif"] else "wav"
                 output_filename = f"{base_name}.{out_ext}"
                 output_path = os.path.join(work_dir, output_filename)
 
+                wrap_codec = "pcm_s16be" if out_ext in ["aiff", "aif"] else "pcm_s16le"
                 wrap_cmd = [
                     "ffmpeg", "-y", "-threads", "1",
-                    "-f", "u8", "-ar", sr_val, "-ac", ch_val,
-                    "-i", quantized_u8_path,
-                    "-acodec", "pcm_u8",
+                    "-f", "s16le", "-ar", sr_val, "-ac", ch_val,
+                    "-i", quantized_s16_path,
+                    "-acodec", wrap_codec,
                     output_path
                 ]
                 wrap_res = subprocess.run(wrap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
