@@ -9,7 +9,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg + NumPy 1-4bit Bit-Packed PCM Converter API")
+app = FastAPI(title="FFmpeg + NumPy Full Converter API")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,15 +25,41 @@ app.add_middleware(
     expose_headers=["Content-Disposition"],
 )
 
+
 def cleanup_dir(dir_path: str):
     shutil.rmtree(dir_path, ignore_errors=True)
+
+
+def is_empty_param(val: Optional[str]) -> bool:
+    if val is None:
+        return True
+    s = str(val).strip().lower()
+    return s in ["", "none", "null", "undefined", "nan"]
+
+
+def parse_time_to_seconds(t_str: Optional[str]) -> Optional[float]:
+    if is_empty_param(t_str):
+        return None
+    s = str(t_str).strip()
+    try:
+        if ":" in s:
+            parts = [float(p) for p in s.split(":")]
+            if len(parts) == 3:
+                return parts[0] * 3600 + parts[1] * 60 + parts[2]
+            elif len(parts) == 2:
+                return parts[0] * 60 + parts[1]
+        return float(s)
+    except ValueError:
+        return None
+
 
 def extract_ffmpeg_error(stderr_text: str) -> str:
     if not stderr_text:
         return "FFmpegからエラー出力がありませんでした。"
     keywords = (
         "error", "invalid", "unknown", "unable", "failed",
-        "not found", "could not", "unsupported", "must be", "does not"
+        "not found", "could not", "unsupported", "must be",
+        "does not", "aborting", "smaller than"
     )
     matched_lines = []
     for line in stderr_text.splitlines():
@@ -46,9 +72,11 @@ def extract_ffmpeg_error(stderr_text: str) -> str:
         return "\n".join(matched_lines[-15:])
     return stderr_text.strip()[-1000:]
 
+
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg + NumPy 1-4bit PCM Server is running"}
+    return {"status": "ok", "message": "FFmpeg Converter Server is running"}
+
 
 def parse_low_bit_pcm(ac_lower: str) -> Optional[int]:
     if "adpcm" in ac_lower:
@@ -67,15 +95,16 @@ def parse_low_bit_pcm(ac_lower: str) -> Optional[int]:
             return b
     return None
 
+
 def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str], Optional[int]]:
-    if not acodec or acodec.lower() in ["none", "null", ""]:
+    if is_empty_param(acodec):
         if target_ext == "raw":
             return "pcm_s16le", None
         return None, None
-    if acodec.lower() == "vn":
+    if str(acodec).strip().lower() == "vn":
         return None, None
 
-    ac_lower = acodec.lower().strip()
+    ac_lower = str(acodec).lower().strip()
     low_bits = parse_low_bit_pcm(ac_lower)
     if low_bits is not None:
         return "pcm_u8", low_bits
@@ -108,7 +137,8 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
         else:
             return "pcm_s16le", None
 
-    return acodec, None
+    return str(acodec).strip(), None
+
 
 def build_atempo_filters(speed_val: float) -> list[str]:
     filters = []
@@ -121,6 +151,19 @@ def build_atempo_filters(speed_val: float) -> list[str]:
         rem /= 0.5
     filters.append(f"atempo={rem:.6g}")
     return filters
+
+
+def build_audio_filters(volume: Optional[str], speed_val: Optional[float]) -> list[str]:
+    filters = []
+    if not is_empty_param(volume):
+        vol_str = str(volume).strip()
+        if not vol_str.lower().endswith("db"):
+            vol_str += "dB"
+        filters.append(f"volume={vol_str}")
+    if speed_val is not None and speed_val > 0:
+        filters.extend(build_atempo_filters(speed_val))
+    return filters
+
 
 def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
     samples = np.frombuffer(u8_bytes, dtype=np.uint8)
@@ -169,6 +212,18 @@ def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> by
 
     return samples.tobytes()
 
+
+def append_time_args_before_input(cmd: list[str], start_sec: Optional[float]):
+    if start_sec is not None and start_sec > 0:
+        cmd.extend(["-ss", f"{start_sec:.6g}"])
+
+
+def append_end_time_after_input(cmd: list[str], start_sec: Optional[float], end_sec: Optional[float]):
+    effective_start = start_sec if (start_sec is not None and start_sec > 0) else 0.0
+    if end_sec is not None and end_sec > 0 and end_sec > effective_start:
+        cmd.extend(["-to", f"{end_sec:.6g}"])
+
+
 @app.post("/convert")
 async def convert_media(
     background_tasks: BackgroundTasks,
@@ -204,42 +259,35 @@ async def convert_media(
             while chunk := await file.read(1024 * 1024):
                 buffer.write(chunk)
 
+        start_sec = parse_time_to_seconds(start_time)
+        end_sec = parse_time_to_seconds(end_time)
+
+        spd_float: Optional[float] = None
+        if not is_empty_param(speed):
+            try:
+                val = float(str(speed).strip())
+                if val > 0:
+                    spd_float = val
+            except ValueError:
+                pass
+
         real_acodec, low_bits = resolve_acodec(acodec, target_ext)
 
         # --- 1〜4bit PCM 専用パイプライン ---
         if low_bits is not None:
             temp_u8_path = os.path.join(work_dir, "temp_u8.raw")
             cmd = ["ffmpeg", "-y", "-threads", "1"]
-
-            if start_time and start_time.lower() not in ["none", "null", ""]:
-                cmd.extend(["-ss", str(start_time).strip()])
-
+            append_time_args_before_input(cmd, start_sec)
             cmd.extend(["-i", input_path])
-
-            if end_time and end_time.lower() not in ["none", "null", ""]:
-                cmd.extend(["-to", str(end_time).strip()])
+            append_end_time_after_input(cmd, start_sec, end_sec)
 
             cmd.extend(["-vn", "-acodec", "pcm_u8"])
 
-            ch_val = str(channels).strip() if (channels and channels.lower() not in ["none", "null", ""]) else "2"
-            sr_val = str(sample_rate).strip() if (sample_rate and sample_rate.lower() not in ["none", "null", ""]) else "44100"
+            ch_val = str(channels).strip() if not is_empty_param(channels) else "2"
+            sr_val = str(sample_rate).strip() if not is_empty_param(sample_rate) else "44100"
             cmd.extend(["-ac", ch_val, "-ar", sr_val])
 
-            audio_filters = ["aresample=dither_method=none"]
-            if volume and volume.lower() not in ["none", "null", ""]:
-                vol_str = str(volume).strip()
-                if not vol_str.lower().endswith("db"):
-                    vol_str += "dB"
-                audio_filters.append(f"volume={vol_str}")
-
-            if speed and speed.lower() not in ["none", "null", ""]:
-                try:
-                    spd_val = float(str(speed).strip())
-                    if spd_val > 0:
-                        audio_filters.extend(build_atempo_filters(spd_val))
-                except ValueError:
-                    pass
-
+            audio_filters = ["aresample=dither_method=none"] + build_audio_filters(volume, spd_float)
             cmd.extend(["-af", ",".join(audio_filters), "-f", "u8", temp_u8_path])
             print(f"実行コマンド(1-4bit前処理): {' '.join(cmd)}")
 
@@ -289,51 +337,30 @@ async def convert_media(
             has_video_stream = bool(probe_res.stdout.strip())
 
             cmd = ["ffmpeg", "-y", "-threads", "1"]
-
-            if start_time and start_time.lower() not in ["none", "null", ""]:
-                cmd.extend(["-ss", str(start_time).strip()])
-
+            append_time_args_before_input(cmd, start_sec)
             cmd.extend(["-i", input_path])
-
-            if end_time and end_time.lower() not in ["none", "null", ""]:
-                cmd.extend(["-to", str(end_time).strip()])
-
-            spd_float: Optional[float] = None
-            if speed and speed.lower() not in ["none", "null", ""]:
-                try:
-                    val = float(str(speed).strip())
-                    if val > 0:
-                        spd_float = val
-                except ValueError:
-                    pass
+            append_end_time_after_input(cmd, start_sec, end_sec)
 
             if is_raw:
                 cmd.append("-vn")
                 ac_out = real_acodec or "pcm_s16le"
                 cmd.extend(["-acodec", ac_out])
 
-                if channels and channels.lower() not in ["none", "null", ""]:
+                if not is_empty_param(channels):
                     cmd.extend(["-ac", str(channels).strip()])
                 else:
                     cmd.extend(["-ac", "2"])
 
-                if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
+                if not is_empty_param(sample_rate):
                     cmd.extend(["-ar", str(sample_rate).strip()])
                 else:
                     cmd.extend(["-ar", "44100"])
 
-                audio_filters = []
-                if volume and volume.lower() not in ["none", "null", ""]:
-                    vol_str = str(volume).strip()
-                    if not vol_str.lower().endswith("db"):
-                        vol_str += "dB"
-                    audio_filters.append(f"volume={vol_str}")
-                if spd_float is not None:
-                    audio_filters.extend(build_atempo_filters(spd_float))
+                audio_filters = build_audio_filters(volume, spd_float)
                 if audio_filters:
                     cmd.extend(["-af", ",".join(audio_filters)])
 
-                if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
+                if not is_empty_param(audio_bitrate):
                     cmd.extend(["-b:a", str(audio_bitrate).strip()])
 
                 pcm_fmt_map = {
@@ -345,13 +372,14 @@ async def convert_media(
                 }
                 raw_fmt = pcm_fmt_map.get(ac_out)
                 cmd.extend(["-f", raw_fmt if raw_fmt else "data"])
+
             else:
                 video_filters = []
                 if spd_float is not None and has_video_stream:
-                    video_filters.append(f"setpts=PTS/{spd_float}")
+                    video_filters.append(f"setpts=PTS/{spd_float:.6g}")
 
-                if has_video_stream and vcodec and vcodec.lower() not in ["none", "null", "", "an"]:
-                    vc_lower = vcodec.lower().strip()
+                if has_video_stream and not is_empty_param(vcodec) and str(vcodec).strip().lower() != "an":
+                    vc_lower = str(vcodec).lower().strip()
                     if vc_lower in ["h.264", "h264"]:
                         real_vcodec = "libx264"
                     elif vc_lower in ["h.265", "h265", "hevc"]:
@@ -363,21 +391,21 @@ async def convert_media(
                     elif vc_lower in ["mjpeg"]:
                         real_vcodec = "mjpeg"
                     else:
-                        real_vcodec = vcodec
+                        real_vcodec = str(vcodec).strip()
 
                     cmd.extend(["-vcodec", real_vcodec])
                     if vc_lower == "divx":
                         cmd.extend(["-vtag", "DX50"])
 
-                    if pix_fmt and pix_fmt.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(pix_fmt):
                         cmd.extend(["-pix_fmt", str(pix_fmt).strip()])
-                    if aspect and aspect.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(aspect):
                         cmd.extend(["-aspect", str(aspect).strip()])
-                    if resolution and resolution.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(resolution):
                         cmd.extend(["-s", str(resolution).strip()])
-                    if fps and fps.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(fps):
                         cmd.extend(["-r", str(fps).strip()])
-                    if video_bitrate and video_bitrate.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(video_bitrate):
                         cmd.extend(["-b:v", str(video_bitrate).strip()])
                     if video_filters:
                         cmd.extend(["-vf", ",".join(video_filters)])
@@ -388,23 +416,16 @@ async def convert_media(
 
                 if real_acodec:
                     cmd.extend(["-acodec", real_acodec])
-                    if channels and channels.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(channels):
                         cmd.extend(["-ac", str(channels).strip()])
-                    if sample_rate and sample_rate.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(sample_rate):
                         cmd.extend(["-ar", str(sample_rate).strip()])
 
-                    audio_filters = []
-                    if volume and volume.lower() not in ["none", "null", ""]:
-                        vol_str = str(volume).strip()
-                        if not vol_str.lower().endswith("db"):
-                            vol_str += "dB"
-                        audio_filters.append(f"volume={vol_str}")
-                    if spd_float is not None:
-                        audio_filters.extend(build_atempo_filters(spd_float))
+                    audio_filters = build_audio_filters(volume, spd_float)
                     if audio_filters:
                         cmd.extend(["-af", ",".join(audio_filters)])
 
-                    if audio_bitrate and audio_bitrate.lower() not in ["none", "null", ""]:
+                    if not is_empty_param(audio_bitrate):
                         cmd.extend(["-b:a", str(audio_bitrate).strip()])
                 else:
                     cmd.append("-an")
