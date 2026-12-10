@@ -165,8 +165,11 @@ def build_audio_filters(volume: Optional[str], speed_val: Optional[float]) -> li
     return filters
 
 
-def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
+def quantize_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> bytes:
     samples = np.frombuffer(u8_bytes, dtype=np.uint8)
+    if samples.size == 0:
+        return b""
+
     levels = (1 << bits) - 1
     quantized = np.round((samples.astype(np.float32) / 255.0) * levels).astype(np.uint8)
 
@@ -177,30 +180,30 @@ def quantize_and_pack_low_bit(u8_bytes: bytes, bits: int, pack_bits: bool) -> by
     if bits == 4:
         if len(quantized) % 2 != 0:
             quantized = np.append(quantized, 0)
-        packed = (quantized[0::2] << 4) | (quantized[1::2] & 0x0F)
-        return packed.astype(np.uint8).tobytes()
+        hi = (quantized[0::2].astype(np.uint16) << 4) & 0xF0
+        lo = quantized[1::2].astype(np.uint16) & 0x0F
+        return (hi | lo).astype(np.uint8).tobytes()
 
     elif bits == 2:
         pad = (-len(quantized)) % 4
         if pad:
             quantized = np.pad(quantized, (0, pad))
-        packed = (
-            (quantized[0::4] << 6)
-            | ((quantized[1::4] & 0x03) << 4)
-            | ((quantized[2::4] & 0x03) << 2)
-            | (quantized[3::4] & 0x03)
-        )
-        return packed.astype(np.uint8).tobytes()
+        b0 = (quantized[0::4].astype(np.uint16) << 6) & 0xC0
+        b1 = (quantized[1::4].astype(np.uint16) << 4) & 0x30
+        b2 = (quantized[2::4].astype(np.uint16) << 2) & 0x0C
+        b3 = quantized[3::4].astype(np.uint16) & 0x03
+        return (b0 | b1 | b2 | b3).astype(np.uint8).tobytes()
 
     elif bits == 1:
-        return np.packbits(quantized).tobytes()
+        bit_vals = (quantized > 0).astype(np.uint8)
+        return np.packbits(bit_vals, bitorder="big").tobytes()
 
     elif bits == 3:
         out = bytearray()
         bit_buf = 0
         bit_count = 0
         for val in quantized.tolist():
-            bit_buf = (bit_buf << 3) | (val & 0x07)
+            bit_buf = (bit_buf << 3) | (int(val) & 0x07)
             bit_count += 3
             while bit_count >= 8:
                 bit_count -= 8
@@ -281,14 +284,20 @@ async def convert_media(
             cmd.extend(["-i", input_path])
             append_end_time_after_input(cmd, start_sec, end_sec)
 
-            cmd.extend(["-vn", "-acodec", "pcm_u8"])
-
-            ch_val = str(channels).strip() if not is_empty_param(channels) else "2"
+            ch_val = str(channels).strip() if not is_empty_param(channels) else "1"
             sr_val = str(sample_rate).strip() if not is_empty_param(sample_rate) else "44100"
-            cmd.extend(["-ac", ch_val, "-ar", sr_val])
 
-            audio_filters = ["aresample=dither_method=none"] + build_audio_filters(volume, spd_float)
-            cmd.extend(["-af", ",".join(audio_filters), "-f", "u8", temp_u8_path])
+            audio_filters = build_audio_filters(volume, spd_float)
+            audio_filters.append("aformat=sample_fmts=u8")
+
+            cmd.extend([
+                "-vn",
+                "-ac", ch_val,
+                "-ar", sr_val,
+                "-af", ",".join(audio_filters),
+                "-f", "u8",
+                temp_u8_path
+            ])
             print(f"実行コマンド(1-4bit前処理): {' '.join(cmd)}")
 
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
@@ -301,24 +310,33 @@ async def convert_media(
             with open(temp_u8_path, "rb") as f:
                 raw_u8 = f.read()
 
-            processed_bytes = quantize_and_pack_low_bit(raw_u8, low_bits, pack_bits=is_raw)
+            if len(raw_u8) == 0:
+                cleanup_dir(work_dir)
+                raise HTTPException(status_code=400, detail="変換対象の音声データが空です（開始・終了時間の指定を確認してください）。")
 
             if is_raw:
+                processed_bytes = quantize_low_bit(raw_u8, low_bits, pack_bits=True)
                 with open(output_path, "wb") as f:
                     f.write(processed_bytes)
             else:
-                packed_u8_path = os.path.join(work_dir, "quantized_u8.raw")
-                with open(packed_u8_path, "wb") as f:
-                    f.write(processed_bytes)
+                quantized_u8 = quantize_low_bit(raw_u8, low_bits, pack_bits=False)
+                quantized_u8_path = os.path.join(work_dir, "quantized_u8.raw")
+                with open(quantized_u8_path, "wb") as f:
+                    f.write(quantized_u8)
+
+                out_ext = target_ext if target_ext in ["wav", "aiff", "aif"] else "wav"
+                output_filename = f"{base_name}.{out_ext}"
+                output_path = os.path.join(work_dir, output_filename)
+
                 wrap_cmd = [
                     "ffmpeg", "-y", "-threads", "1",
                     "-f", "u8", "-ar", sr_val, "-ac", ch_val,
-                    "-i", packed_u8_path,
+                    "-i", quantized_u8_path,
                     "-acodec", "pcm_u8",
                     output_path
                 ]
                 wrap_res = subprocess.run(wrap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
-                if wrap_res.returncode != 0 or not os.path.exists(output_path):
+                if wrap_res.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
                     err_detail = extract_ffmpeg_error(wrap_res.stderr)
                     print(f"FFmpegコンテナ出力エラー:\n{wrap_res.stderr}")
                     cleanup_dir(work_dir)
@@ -434,7 +452,7 @@ async def convert_media(
             print(f"実行コマンド: {' '.join(cmd)}")
 
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
-            if result.returncode != 0 or not os.path.exists(output_path):
+            if result.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
                 err_detail = extract_ffmpeg_error(result.stderr)
                 print(f"FFmpegエラー詳細:\n{result.stderr}")
                 cleanup_dir(work_dir)
@@ -442,16 +460,17 @@ async def convert_media(
 
         background_tasks.add_task(cleanup_dir, work_dir)
 
+        actual_ext = os.path.splitext(output_filename)[1].lower().lstrip(".")
         mime_map = {
             "mp4": "video/mp4", "m4v": "video/x-m4v", "mov": "video/quicktime",
             "avi": "video/x-msvideo", "mkv": "video/x-matroska", "webm": "video/webm",
             "3gp": "video/3gpp", "3g2": "video/3gpp2", "gif": "image/gif",
             "mp3": "audio/mpeg", "wav": "audio/wav", "aac": "audio/aac",
             "ogg": "audio/ogg", "opus": "audio/opus", "flac": "audio/flac",
-            "aiff": "audio/aiff", "ac3": "audio/ac3", "eac3": "audio/eac3",
-            "amr": "audio/amr", "raw": "application/octet-stream"
+            "aiff": "audio/aiff", "aif": "audio/aiff", "ac3": "audio/ac3",
+            "eac3": "audio/eac3", "amr": "audio/amr", "raw": "application/octet-stream"
         }
-        mime_type = mime_map.get(target_ext, "application/octet-stream")
+        mime_type = mime_map.get(actual_ext, "application/octet-stream")
 
         return FileResponse(
             path=output_path,
