@@ -74,6 +74,25 @@ def extract_ffmpeg_error(stderr_text: str) -> str:
     return stderr_text.strip()[-1000:]
 
 
+def probe_audio_params(input_path: str) -> tuple[Optional[str], Optional[str]]:
+    """入力音声の (channels, sample_rate) を取得する"""
+    try:
+        cmd = [
+            "ffprobe", "-v", "error",
+            "-select_streams", "a:0",
+            "-show_entries", "stream=channels,sample_rate",
+            "-of", "default=noprint_wrappers=1:nokey=1",
+            input_path
+        ]
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
+        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
+        ch = lines[0] if len(lines) >= 1 else None
+        sr = lines[1] if len(lines) >= 2 else None
+        return ch, sr
+    except Exception:
+        return None, None
+
+
 @app.get("/")
 def health_check():
     return {"status": "ok", "message": "FFmpeg Converter Server is running (1-4bit & 6bit Signed/Unsigned supported)"}
@@ -86,7 +105,6 @@ def parse_custom_bit_pcm(ac_lower: str) -> Optional[tuple[int, bool]]:
     if "adpcm" in ac_lower:
         return None
 
-    # 8 / 16 / 24 / 32 / 64 bit などの標準ビット深度は対象外
     if re.search(r"(?<!\d)(8|16|24|32|64)(?!\d)", ac_lower):
         return None
 
@@ -230,30 +248,45 @@ def pack_codes_to_bytes(codes: np.ndarray, bits: int) -> bytes:
     return c.tobytes()
 
 
+def tpdf_dither(rng: np.random.Generator, size: int) -> np.ndarray:
+    """1 LSB幅の三角分布ディザ（TPDF）を生成"""
+    r1 = rng.random(size, dtype=np.float32)
+    r2 = rng.random(size, dtype=np.float32)
+    return r1 - r2  # [-1.0, +1.0]
+
+
 def process_custom_bit_pcm(s16_bytes: bytes, bits: int, is_signed: bool, is_raw: bool) -> bytes:
     """
     s16le バイト列から 1〜4bit / 6bit の signed / unsigned データを生成する。
+    元の音源の輪郭・音量をできるだけ維持しつつ量子化を行う。
     """
     samples = np.frombuffer(s16_bytes, dtype="<i2")
     if samples.size == 0:
         return b""
 
     norm = np.clip(samples.astype(np.float32) / 32768.0, -1.0, 0.9999695)
+    rng = np.random.default_rng(42)
 
     if is_signed:
         if bits == 1:
-            s_vals = np.where(norm < 0.0, -1, 0).astype(np.int8)
+            # 1bit signed: 0中心の対称的な2値（-1 / +1）でDCオフセットを防止
+            dither = 0.0 if is_raw else 0.35 * tpdf_dither(rng, norm.size)
+            pos_mask = (norm + dither) >= 0.0
             if is_raw:
-                codes = (s_vals & 0x01).astype(np.uint8)
+                codes = np.where(pos_mask, 1, 0).astype(np.uint8)
                 return pack_codes_to_bytes(codes, 1)
-            reconstructed = np.where(s_vals < 0, -32768, 16384).astype("<i2")
+            reconstructed = np.where(pos_mask, 24576, -24576).astype("<i2")
             return reconstructed.tobytes()
 
         min_val = -(1 << (bits - 1))       # 2bit:-2, 3bit:-4, 4bit:-8, 6bit:-32
         max_val = (1 << (bits - 1)) - 1    # 2bit:+1, 3bit:+3, 4bit:+7, 6bit:+31
         scale = float(1 << (bits - 1))     # 2bit:2.0, 3bit:4.0, 4bit:8.0, 6bit:32.0
 
-        s_vals = np.clip(np.round(norm * scale), min_val, max_val).astype(np.int16)
+        scaled = norm * scale
+        if not is_raw and bits <= 4:
+            scaled = scaled + tpdf_dither(rng, scaled.size)
+
+        s_vals = np.clip(np.round(scaled), min_val, max_val).astype(np.int16)
         if is_raw:
             mask = (1 << bits) - 1
             codes = (s_vals & mask).astype(np.uint8)
@@ -263,9 +296,12 @@ def process_custom_bit_pcm(s16_bytes: bytes, bits: int, is_signed: bool, is_raw:
         return reconstructed.tobytes()
 
     else:
-        levels = (1 << bits) - 1  # 6bit: 63 (0..63)
-        u01 = (norm + 1.0) * 0.5
-        u_vals = np.clip(np.round(u01 * levels), 0, levels).astype(np.uint8)
+        levels = (1 << bits) - 1
+        u01 = (norm + 1.0) * 0.5 * levels
+        if not is_raw and bits <= 4:
+            u01 = u01 + tpdf_dither(rng, u01.size)
+
+        u_vals = np.clip(np.round(u01), 0, levels).astype(np.uint8)
 
         if is_raw:
             return pack_codes_to_bytes(u_vals, bits)
@@ -337,14 +373,15 @@ async def convert_media(
         # --- 1〜4bit / 6bit PCM (Signed / Unsigned) 専用パイプライン ---
         if custom_bit_info is not None:
             low_bits, is_signed = custom_bit_info
+            src_ch, src_sr = probe_audio_params(input_path)
+            ch_val = str(channels).strip() if not is_empty_param(channels) else (src_ch or "1")
+            sr_val = str(sample_rate).strip() if not is_empty_param(sample_rate) else (src_sr or "44100")
+
             temp_s16_path = os.path.join(work_dir, "temp_s16.raw")
             cmd = ["ffmpeg", "-y", "-threads", "1"]
             append_time_args_before_input(cmd, start_sec)
             cmd.extend(["-i", input_path])
             append_end_time_after_input(cmd, start_sec, end_sec)
-
-            ch_val = str(channels).strip() if not is_empty_param(channels) else "2"
-            sr_val = str(sample_rate).strip() if not is_empty_param(sample_rate) else "44100"
 
             audio_filters = build_audio_filters(volume, spd_float)
             audio_filters.append("aformat=sample_fmts=s16")
@@ -432,13 +469,8 @@ async def convert_media(
 
                 if not is_empty_param(channels):
                     cmd.extend(["-ac", str(channels).strip()])
-                else:
-                    cmd.extend(["-ac", "2"])
-
                 if not is_empty_param(sample_rate):
                     cmd.extend(["-ar", str(sample_rate).strip()])
-                else:
-                    cmd.extend(["-ar", "44100"])
 
                 audio_filters = build_audio_filters(volume, spd_float)
                 if audio_filters:
