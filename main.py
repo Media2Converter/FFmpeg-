@@ -10,7 +10,7 @@ from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTa
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg + NumPy Full Converter API (1-4bit & 6bit Signed/Unsigned PCM)")
+app = FastAPI(title="FFmpeg + NumPy Full Converter API (Clean Bit-Packing)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -75,7 +75,6 @@ def extract_ffmpeg_error(stderr_text: str) -> str:
 
 
 def probe_audio_params(input_path: str) -> tuple[Optional[str], Optional[str]]:
-    """入力音声の (channels, sample_rate) を取得する"""
     try:
         cmd = [
             "ffprobe", "-v", "error",
@@ -95,7 +94,7 @@ def probe_audio_params(input_path: str) -> tuple[Optional[str], Optional[str]]:
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Converter Server is running (1-4bit & 6bit Signed/Unsigned supported)"}
+    return {"status": "ok", "message": "FFmpeg Converter Server is running (Clean Bit-Packing enabled)"}
 
 
 def parse_custom_bit_pcm(ac_lower: str) -> Optional[tuple[int, bool]]:
@@ -205,14 +204,18 @@ def build_audio_filters(volume: Optional[str], speed_val: Optional[float]) -> li
     return filters
 
 
-def pack_codes_to_bytes(codes: np.ndarray, bits: int) -> bytes:
-    """0 〜 (2^bits - 1) の整数コード列を任意ビット幅（1〜4bit, 6bit）で連続ビットパッキングする"""
+def pack_codes_to_bytes(codes: np.ndarray, bits: int, pad_code: int = 0) -> bytes:
+    """
+    0 〜 (2^bits - 1) の整数コード列を 1〜4bit / 6bit で整然とビットパッキングする。
+    末尾の端数サンプルは pad_code（既定は無音/中央値側）で補完してプチノイズを防ぐ。
+    """
     mask = (1 << bits) - 1
+    pad_val = int(pad_code) & mask
     c = (codes & mask).astype(np.uint8)
 
     if bits == 4:
         if len(c) % 2 != 0:
-            c = np.append(c, 0)
+            c = np.append(c, pad_val)
         hi = (c[0::2].astype(np.uint16) << 4) & 0xF0
         lo = c[1::2].astype(np.uint16) & 0x0F
         return (hi | lo).astype(np.uint8).tobytes()
@@ -220,7 +223,7 @@ def pack_codes_to_bytes(codes: np.ndarray, bits: int) -> bytes:
     elif bits == 2:
         pad = (-len(c)) % 4
         if pad:
-            c = np.pad(c, (0, pad))
+            c = np.pad(c, (0, pad), constant_values=pad_val)
         b0 = (c[0::4].astype(np.uint16) << 6) & 0xC0
         b1 = (c[1::4].astype(np.uint16) << 4) & 0x30
         b2 = (c[2::4].astype(np.uint16) << 2) & 0x0C
@@ -228,13 +231,18 @@ def pack_codes_to_bytes(codes: np.ndarray, bits: int) -> bytes:
         return (b0 | b1 | b2 | b3).astype(np.uint8).tobytes()
 
     elif bits == 1:
+        pad = (-len(c)) % 8
+        if pad:
+            c = np.pad(c, (0, pad), constant_values=pad_val)
         return np.packbits(c, bitorder="big").tobytes()
 
     elif bits in (3, 6):
+        pad = (-len(c)) % 8
+        vals = c.tolist() + ([pad_val] * pad if pad else [])
         out = bytearray()
         bit_buf = 0
         bit_count = 0
-        for val in c.tolist():
+        for val in vals:
             bit_buf = (bit_buf << bits) | (int(val) & mask)
             bit_count += bits
             while bit_count >= 8:
@@ -252,59 +260,75 @@ def tpdf_dither(rng: np.random.Generator, size: int) -> np.ndarray:
     """1 LSB幅の三角分布ディザ（TPDF）を生成"""
     r1 = rng.random(size, dtype=np.float32)
     r2 = rng.random(size, dtype=np.float32)
-    return r1 - r2  # [-1.0, +1.0]
+    return r1 - r2
+
+
+def smooth_low_bit_jitter(norm: np.ndarray, bits: int, is_signed: bool) -> np.ndarray:
+    """
+    低ビット量子化時の微小ノイズによる不要なビット反転を抑える自動補正。
+    無音付近のわずかなヒスや微小揺れを滑らかに抑える。
+    """
+    if bits >= 6:
+        return norm
+    # 無音付近の微小振幅（約 -36dB 以下相当）をわずかに減衰させてパタつきノイズを抑制
+    gate_threshold = 0.015 if bits <= 2 else 0.008
+    abs_n = np.abs(norm)
+    scale_factor = np.where(abs_n < gate_threshold, abs_n / max(gate_threshold, 1e-6), 1.0)
+    # 滑らかな遷移
+    smooth_gain = np.where(abs_n < gate_threshold, scale_factor ** 1.5, 1.0)
+    return norm * smooth_gain
 
 
 def process_custom_bit_pcm(s16_bytes: bytes, bits: int, is_signed: bool, is_raw: bool) -> bytes:
     """
-    s16le バイト列から 1〜4bit / 6bit の signed / unsigned データを生成する。
-    元の音源の輪郭・音量をできるだけ維持しつつ量子化を行う。
+    s16le バイト列から 1〜4bit / 6bit の signed / unsigned データを自動微調整して生成する。
     """
     samples = np.frombuffer(s16_bytes, dtype="<i2")
     if samples.size == 0:
         return b""
 
     norm = np.clip(samples.astype(np.float32) / 32768.0, -1.0, 0.9999695)
+    norm = smooth_low_bit_jitter(norm, bits, is_signed)
     rng = np.random.default_rng(42)
 
     if is_signed:
         if bits == 1:
-            # 1bit signed: 0中心の対称的な2値（-1 / +1）でDCオフセットを防止
-            dither = 0.0 if is_raw else 0.35 * tpdf_dither(rng, norm.size)
+            dither = 0.0 if is_raw else 0.25 * tpdf_dither(rng, norm.size)
             pos_mask = (norm + dither) >= 0.0
             if is_raw:
                 codes = np.where(pos_mask, 1, 0).astype(np.uint8)
-                return pack_codes_to_bytes(codes, 1)
-            reconstructed = np.where(pos_mask, 24576, -24576).astype("<i2")
+                return pack_codes_to_bytes(codes, 1, pad_code=0)
+            reconstructed = np.where(pos_mask, 22000, -22000).astype("<i2")
             return reconstructed.tobytes()
 
-        min_val = -(1 << (bits - 1))       # 2bit:-2, 3bit:-4, 4bit:-8, 6bit:-32
-        max_val = (1 << (bits - 1)) - 1    # 2bit:+1, 3bit:+3, 4bit:+7, 6bit:+31
-        scale = float(1 << (bits - 1))     # 2bit:2.0, 3bit:4.0, 4bit:8.0, 6bit:32.0
+        min_val = -(1 << (bits - 1))
+        max_val = (1 << (bits - 1)) - 1
+        scale = float(1 << (bits - 1))
 
         scaled = norm * scale
         if not is_raw and bits <= 4:
-            scaled = scaled + tpdf_dither(rng, scaled.size)
+            scaled = scaled + 0.75 * tpdf_dither(rng, scaled.size)
 
         s_vals = np.clip(np.round(scaled), min_val, max_val).astype(np.int16)
         if is_raw:
             mask = (1 << bits) - 1
             codes = (s_vals & mask).astype(np.uint8)
-            return pack_codes_to_bytes(codes, bits)
+            return pack_codes_to_bytes(codes, bits, pad_code=0)
 
         reconstructed = np.clip(np.round((s_vals.astype(np.float32) / scale) * 32767.0), -32768, 32767).astype("<i2")
         return reconstructed.tobytes()
 
     else:
         levels = (1 << bits) - 1
-        u01 = (norm + 1.0) * 0.5 * levels
+        center_code = 1 << (bits - 1)
+        u_pos = (norm + 1.0) * 0.5 * levels
         if not is_raw and bits <= 4:
-            u01 = u01 + tpdf_dither(rng, u01.size)
+            u_pos = u_pos + 0.75 * tpdf_dither(rng, u_pos.size)
 
-        u_vals = np.clip(np.round(u01), 0, levels).astype(np.uint8)
+        u_vals = np.clip(np.round(u_pos), 0, levels).astype(np.uint8)
 
         if is_raw:
-            return pack_codes_to_bytes(u_vals, bits)
+            return pack_codes_to_bytes(u_vals, bits, pad_code=center_code)
 
         reconstructed_u8 = np.clip(np.round((u_vals.astype(np.float32) / levels) * 255.0), 0, 255).astype(np.uint8)
         return reconstructed_u8.tobytes()
