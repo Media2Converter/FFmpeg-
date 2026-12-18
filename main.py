@@ -4,13 +4,14 @@ import shutil
 import subprocess
 import tempfile
 import uuid
+from functools import lru_cache
 from typing import Optional
 import numpy as np
 from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg + NumPy Full Converter API (Clean Bit-Packing)")
+app = FastAPI(title="FFmpeg + NumPy Full Converter API (Clean Bit-Packing & AMR Safe)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -84,6 +85,41 @@ def extract_ffmpeg_error(stderr_text: str) -> str:
     return stderr_text.strip()[-1000:]
 
 
+@lru_cache(maxsize=1)
+def get_available_encoders() -> set[str]:
+    try:
+        res = subprocess.run(
+            ["ffmpeg", "-hide_banner", "-encoders"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=15
+        )
+        encoders: set[str] = set()
+        for line in res.stdout.splitlines():
+            m = re.match(r"^\s*[VAS\.]{6}\s+([A-Za-z0-9_]+)\s+", line)
+            if m:
+                encoders.add(m.group(1).strip())
+        return encoders
+    except Exception:
+        return set()
+
+
+def resolve_amr_encoder(want_wb: bool) -> tuple[str, str, str]:
+    """
+    利用可能なAMRエンコーダーを返し、(encoder_name, default_channels, default_sample_rate) を返す。
+    """
+    available = get_available_encoders()
+    if want_wb:
+        for cand in ("libopencore_amrwb", "libvo_amrwbenc"):
+            if not available or cand in available:
+                return cand, "1", "16000"
+    for cand in ("libopencore_amrnb", "amr_nb"):
+        if not available or cand in available:
+            return cand, "1", "8000"
+    return "libopencore_amrnb", "1", "8000"
+
+
 def probe_audio_params(input_path: str) -> tuple[Optional[str], Optional[str]]:
     try:
         cmd = [
@@ -104,7 +140,7 @@ def probe_audio_params(input_path: str) -> tuple[Optional[str], Optional[str]]:
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Converter Server is running (Clean Bit-Packing enabled)"}
+    return {"status": "ok", "message": "FFmpeg Converter Server is running (Clean Bit-Packing & AMR Safe)"}
 
 
 def parse_custom_bit_pcm(ac_lower: str) -> Optional[tuple[int, bool]]:
@@ -142,6 +178,9 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
     if is_empty_param(acodec):
         if target_ext in ["raw", "wav"]:
             return "pcm_s16le", None
+        if target_ext == "amr":
+            enc, _, _ = resolve_amr_encoder(want_wb=False)
+            return enc, None
         return None, None
     if str(acodec).strip().lower() == "vn":
         return None, None
@@ -164,10 +203,12 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
         return "ac3", None
     elif ac_lower in ["aac"]:
         return "aac", None
-    elif ac_lower in ["amr_nb", "amr-nb", "amrnb"]:
-        return "libopencore_amrnb", None
     elif ac_lower in ["amr_wb", "amr-wb", "amrwb"]:
-        return "libopencore_amrwb", None
+        enc, _, _ = resolve_amr_encoder(want_wb=True)
+        return enc, None
+    elif ac_lower in ["amr_nb", "amr-nb", "amrnb", "amr"]:
+        enc, _, _ = resolve_amr_encoder(want_wb=False)
+        return enc, None
     elif "adpcm" in ac_lower:
         return "adpcm_ms", None
     elif "pcm" in ac_lower:
@@ -573,10 +614,22 @@ async def convert_media(
 
                 if real_acodec:
                     cmd.extend(["-acodec", real_acodec])
-                    if not is_empty_param(channels):
-                        cmd.extend(["-ac", str(channels).strip()])
-                    if not is_empty_param(sample_rate):
-                        cmd.extend(["-ar", str(sample_rate).strip()])
+
+                    # AMRエンコーダー使用時のチャンネル数・サンプルレート自動補完
+                    ch_param = str(channels).strip() if not is_empty_param(channels) else None
+                    sr_param = str(sample_rate).strip() if not is_empty_param(sample_rate) else None
+
+                    if real_acodec == "libopencore_amrnb":
+                        ch_param = ch_param or "1"
+                        sr_param = sr_param or "8000"
+                    elif real_acodec in ("libopencore_amrwb", "libvo_amrwbenc"):
+                        ch_param = ch_param or "1"
+                        sr_param = sr_param or "16000"
+
+                    if ch_param:
+                        cmd.extend(["-ac", ch_param])
+                    if sr_param:
+                        cmd.extend(["-ar", sr_param])
 
                     audio_filters = build_audio_filters(volume, spd_float)
                     if audio_filters:
