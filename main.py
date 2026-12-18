@@ -6,7 +6,7 @@ import tempfile
 import uuid
 from typing import Optional
 import numpy as np
-from fastapi import FastAPI, File, Form, UploadFile, HTTPException, BackgroundTasks
+from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -15,6 +15,7 @@ app = FastAPI(title="FFmpeg + NumPy Full Converter API (Clean Bit-Packing)")
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[
+        "https://dpcm-converter.lovable.app",
         "https://videoaudioconverte.lovable.app",
         "http://localhost:5173",
         "http://localhost:3000",
@@ -36,6 +37,15 @@ def is_empty_param(val: Optional[str]) -> bool:
         return True
     s = str(val).strip().lower()
     return s in ["", "none", "null", "undefined", "nan"]
+
+
+def is_from_dpcm_converter(request: Request) -> bool:
+    origin = (request.headers.get("origin") or "").strip().lower().rstrip("/")
+    referer = (request.headers.get("referer") or "").strip().lower()
+    return (
+        origin == "https://dpcm-converter.lovable.app"
+        or referer.startswith("https://dpcm-converter.lovable.app")
+    )
 
 
 def parse_time_to_seconds(t_str: Optional[str]) -> Optional[float]:
@@ -180,6 +190,8 @@ def resolve_acodec(acodec: Optional[str], target_ext: str) -> tuple[Optional[str
 
 
 def build_atempo_filters(speed_val: float) -> list[str]:
+    if abs(speed_val - 1.0) < 1e-6:
+        return []
     filters = []
     rem = speed_val
     while rem > 2.0:
@@ -188,7 +200,8 @@ def build_atempo_filters(speed_val: float) -> list[str]:
     while rem < 0.5:
         filters.append("atempo=0.5")
         rem /= 0.5
-    filters.append(f"atempo={rem:.6g}")
+    if abs(rem - 1.0) >= 1e-6:
+        filters.append(f"atempo={rem:.6g}")
     return filters
 
 
@@ -270,11 +283,9 @@ def smooth_low_bit_jitter(norm: np.ndarray, bits: int, is_signed: bool) -> np.nd
     """
     if bits >= 6:
         return norm
-    # 無音付近の微小振幅（約 -36dB 以下相当）をわずかに減衰させてパタつきノイズを抑制
     gate_threshold = 0.015 if bits <= 2 else 0.008
     abs_n = np.abs(norm)
     scale_factor = np.where(abs_n < gate_threshold, abs_n / max(gate_threshold, 1e-6), 1.0)
-    # 滑らかな遷移
     smooth_gain = np.where(abs_n < gate_threshold, scale_factor ** 1.5, 1.0)
     return norm * smooth_gain
 
@@ -347,6 +358,7 @@ def append_end_time_after_input(cmd: list[str], start_sec: Optional[float], end_
 
 @app.post("/convert")
 async def convert_media(
+    request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Form(...),
@@ -367,6 +379,7 @@ async def convert_media(
 ):
     target_ext = format.lower().strip().lstrip(".")
     is_raw = (target_ext == "raw")
+    force_1x_speed = is_from_dpcm_converter(request)
 
     work_dir = tempfile.mkdtemp(prefix="ffmpeg_")
     input_filename = file.filename or f"input_{uuid.uuid4().hex}"
@@ -384,7 +397,9 @@ async def convert_media(
         end_sec = parse_time_to_seconds(end_time)
 
         spd_float: Optional[float] = None
-        if not is_empty_param(speed):
+        if force_1x_speed:
+            spd_float = 1.0
+        elif not is_empty_param(speed):
             try:
                 val = float(str(speed).strip())
                 if val > 0:
@@ -418,7 +433,7 @@ async def convert_media(
                 "-f", "s16le",
                 temp_s16_path
             ])
-            print(f"実行コマンド({low_bits}bit {'signed' if is_signed else 'unsigned'} 前処理): {' '.join(cmd)}")
+            print(f"実行コマンド({low_bits}bit {'signed' if is_signed else 'unsigned'}, force_1x={force_1x_speed}): {' '.join(cmd)}")
 
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
             if res.returncode != 0 or not os.path.exists(temp_s16_path):
@@ -517,7 +532,7 @@ async def convert_media(
 
             else:
                 video_filters = []
-                if spd_float is not None and has_video_stream:
+                if spd_float is not None and abs(spd_float - 1.0) >= 1e-6 and has_video_stream:
                     video_filters.append(f"setpts=PTS/{spd_float:.6g}")
 
                 if has_video_stream and not is_empty_param(vcodec) and str(vcodec).strip().lower() != "an":
@@ -573,7 +588,7 @@ async def convert_media(
                     cmd.append("-an")
 
             cmd.extend(["-threads", "1", output_path])
-            print(f"実行コマンド: {' '.join(cmd)}")
+            print(f"実行コマンド(force_1x={force_1x_speed}): {' '.join(cmd)}")
 
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
             if result.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
