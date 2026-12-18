@@ -111,7 +111,7 @@ def resolve_amr_encoder(want_wb: bool) -> tuple[str, str, str]:
     """
     available = get_available_encoders()
     if want_wb:
-        for cand in ("libopencore_amrwb", "libvo_amrwbenc"):
+        for cand in ("libvo_amrwbenc", "libopencore_amrwb"):
             if not available or cand in available:
                 return cand, "1", "16000"
     for cand in ("libopencore_amrnb", "amr_nb"):
@@ -615,14 +615,13 @@ async def convert_media(
                 if real_acodec:
                     cmd.extend(["-acodec", real_acodec])
 
-                    # AMRエンコーダー使用時のチャンネル数・サンプルレート自動補完
                     ch_param = str(channels).strip() if not is_empty_param(channels) else None
                     sr_param = str(sample_rate).strip() if not is_empty_param(sample_rate) else None
 
                     if real_acodec == "libopencore_amrnb":
                         ch_param = ch_param or "1"
                         sr_param = sr_param or "8000"
-                    elif real_acodec in ("libopencore_amrwb", "libvo_amrwbenc"):
+                    elif real_acodec in ("libvo_amrwbenc", "libopencore_amrwb"):
                         ch_param = ch_param or "1"
                         sr_param = sr_param or "16000"
 
