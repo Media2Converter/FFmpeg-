@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import shutil
@@ -5,13 +6,13 @@ import subprocess
 import tempfile
 import uuid
 from functools import lru_cache
-from typing import Optional
+from typing import Any, Optional
 import numpy as np
 from fastapi import FastAPI, File, Form, Request, UploadFile, HTTPException, BackgroundTasks
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
-app = FastAPI(title="FFmpeg + NumPy Full Converter API (Clean Bit-Packing & AMR Safe)")
+app = FastAPI(title="FFmpeg + NumPy Full Converter API (Clean Bit-Packing, AMR Safe & Sample Repair)")
 
 app.add_middleware(
     CORSMiddleware,
@@ -66,23 +67,65 @@ def parse_time_to_seconds(t_str: Optional[str]) -> Optional[float]:
 
 
 def extract_ffmpeg_error(stderr_text: str) -> str:
+    """
+    FFmpegのログから最も重要な原因行だけを簡潔に抽出する。
+    """
     if not stderr_text:
         return "FFmpegからエラー出力がありませんでした。"
-    keywords = (
-        "error", "invalid", "unknown", "unable", "failed",
-        "not found", "could not", "unsupported", "must be",
-        "does not", "aborting", "smaller than"
+
+    high_priority = (
+        "unknown encoder",
+        "encoder not found",
+        "error opening output",
+        "error opening input",
+        "invalid data found",
+        "no such file or directory",
+        "permission denied",
+        "unsupported codec",
+        "conversion failed",
+        "error initializing",
+        "option not found",
+        "cannot find",
     )
-    matched_lines = []
+    fallback_keywords = (
+        "error",
+        "invalid",
+        "unknown",
+        "failed",
+        "not found",
+        "unsupported",
+        "cannot",
+    )
+
+    core_lines: list[str] = []
+    secondary_lines: list[str] = []
+
     for line in stderr_text.splitlines():
         s = line.strip()
-        if not s or s.startswith("--enable-") or s.startswith("libav"):
+        if not s:
             continue
-        if any(k in s.lower() for k in keywords):
-            matched_lines.append(s)
-    if matched_lines:
-        return "\n".join(matched_lines[-15:])
-    return stderr_text.strip()[-1000:]
+        if (
+            s.startswith("--enable-")
+            or s.startswith("--disable-")
+            or s.startswith("libav")
+            or s.startswith("configuration:")
+        ):
+            continue
+
+        low = s.lower()
+        if any(k in low for k in high_priority):
+            if s not in core_lines:
+                core_lines.append(s)
+        elif any(k in low for k in fallback_keywords):
+            if s not in secondary_lines:
+                secondary_lines.append(s)
+
+    selected = core_lines if core_lines else secondary_lines
+    if selected:
+        return "\n".join(selected[-5:])[:600]
+
+    non_empty = [ln.strip() for ln in stderr_text.splitlines() if ln.strip()]
+    return "\n".join(non_empty[-3:])[:600] if non_empty else "不明なFFmpegエラーが発生しました。"
 
 
 @lru_cache(maxsize=1)
@@ -106,9 +149,6 @@ def get_available_encoders() -> set[str]:
 
 
 def resolve_amr_encoder(want_wb: bool) -> tuple[str, str, str]:
-    """
-    利用可能なAMRエンコーダーを返し、(encoder_name, default_channels, default_sample_rate) を返す。
-    """
     available = get_available_encoders()
     if want_wb:
         for cand in ("libvo_amrwbenc", "libopencore_amrwb"):
@@ -120,33 +160,85 @@ def resolve_amr_encoder(want_wb: bool) -> tuple[str, str, str]:
     return "libopencore_amrnb", "1", "8000"
 
 
-def probe_audio_params(input_path: str) -> tuple[Optional[str], Optional[str]]:
+def probe_media_info(media_path: str) -> dict[str, Any]:
+    """
+    ffprobe でメディアのフォーマット・音声・映像情報を取得する。
+    """
+    info: dict[str, Any] = {
+        "valid": False,
+        "format_name": None,
+        "has_video": False,
+        "has_audio": False,
+        "channels": None,
+        "sample_rate": None,
+        "width": None,
+        "height": None,
+        "fps": None,
+    }
     try:
         cmd = [
             "ffprobe", "-v", "error",
-            "-select_streams", "a:0",
-            "-show_entries", "stream=channels,sample_rate",
-            "-of", "default=noprint_wrappers=1:nokey=1",
-            input_path
+            "-show_format",
+            "-show_streams",
+            "-of", "json",
+            media_path
         ]
         res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=30)
-        lines = [ln.strip() for ln in res.stdout.splitlines() if ln.strip()]
-        ch = lines[0] if len(lines) >= 1 else None
-        sr = lines[1] if len(lines) >= 2 else None
-        return ch, sr
+        if res.returncode != 0 or not res.stdout.strip():
+            return info
+
+        data = json.loads(res.stdout)
+        fmt = data.get("format") or {}
+        if fmt.get("format_name"):
+            info["format_name"] = str(fmt["format_name"]).split(",")[0].strip()
+
+        streams = data.get("streams") or []
+        for st in streams:
+            ctype = st.get("codec_type")
+            if ctype == "audio" and not info["has_audio"]:
+                info["has_audio"] = True
+                if st.get("channels"):
+                    info["channels"] = str(st["channels"])
+                if st.get("sample_rate"):
+                    info["sample_rate"] = str(st["sample_rate"])
+            elif ctype == "video" and not info["has_video"]:
+                info["has_video"] = True
+                if st.get("width") and st.get("height"):
+                    info["width"] = int(st["width"])
+                    info["height"] = int(st["height"])
+                r_fps = st.get("r_frame_rate") or st.get("avg_frame_rate")
+                if r_fps and "/" in str(r_fps):
+                    num_s, den_s = str(r_fps).split("/", 1)
+                    try:
+                        num_f, den_f = float(num_s), float(den_s)
+                        if den_f > 0 and num_f > 0:
+                            info["fps"] = f"{num_f / den_f:.6g}"
+                    except ValueError:
+                        pass
+
+        info["valid"] = bool(streams)
+        return info
     except Exception:
-        return None, None
+        return info
+
+
+def probe_audio_params(input_path: str, sample_path: Optional[str] = None) -> tuple[Optional[str], Optional[str]]:
+    src = probe_media_info(input_path)
+    ch = src.get("channels")
+    sr = src.get("sample_rate")
+    if (not ch or not sr) and sample_path and os.path.exists(sample_path):
+        smp = probe_media_info(sample_path)
+        ch = ch or smp.get("channels")
+        sr = sr or smp.get("sample_rate")
+    return ch, sr
 
 
 @app.get("/")
 def health_check():
-    return {"status": "ok", "message": "FFmpeg Converter Server is running (Clean Bit-Packing & AMR Safe)"}
+    return {"status": "ok", "message": "FFmpeg Converter Server is running (Clean Bit-Packing, AMR Safe & Sample Repair)"}
 
 
 def parse_custom_bit_pcm(ac_lower: str) -> Optional[tuple[int, bool]]:
-    """
-    1〜4bit および 6bit のカスタムPCM指定を解析し、(ビット数, is_signed) を返す。
-    """
     if "adpcm" in ac_lower:
         return None
 
@@ -259,10 +351,6 @@ def build_audio_filters(volume: Optional[str], speed_val: Optional[float]) -> li
 
 
 def pack_codes_to_bytes(codes: np.ndarray, bits: int, pad_code: int = 0) -> bytes:
-    """
-    0 〜 (2^bits - 1) の整数コード列を 1〜4bit / 6bit で整然とビットパッキングする。
-    末尾の端数サンプルは pad_code（既定は無音/中央値側）で補完してプチノイズを防ぐ。
-    """
     mask = (1 << bits) - 1
     pad_val = int(pad_code) & mask
     c = (codes & mask).astype(np.uint8)
@@ -311,17 +399,12 @@ def pack_codes_to_bytes(codes: np.ndarray, bits: int, pad_code: int = 0) -> byte
 
 
 def tpdf_dither(rng: np.random.Generator, size: int) -> np.ndarray:
-    """1 LSB幅の三角分布ディザ（TPDF）を生成"""
     r1 = rng.random(size, dtype=np.float32)
     r2 = rng.random(size, dtype=np.float32)
     return r1 - r2
 
 
 def smooth_low_bit_jitter(norm: np.ndarray, bits: int, is_signed: bool) -> np.ndarray:
-    """
-    低ビット量子化時の微小ノイズによる不要なビット反転を抑える自動補正。
-    無音付近のわずかなヒスや微小揺れを滑らかに抑える。
-    """
     if bits >= 6:
         return norm
     gate_threshold = 0.015 if bits <= 2 else 0.008
@@ -332,9 +415,6 @@ def smooth_low_bit_jitter(norm: np.ndarray, bits: int, is_signed: bool) -> np.nd
 
 
 def process_custom_bit_pcm(s16_bytes: bytes, bits: int, is_signed: bool, is_raw: bool) -> bytes:
-    """
-    s16le バイト列から 1〜4bit / 6bit の signed / unsigned データを自動微調整して生成する。
-    """
     samples = np.frombuffer(s16_bytes, dtype="<i2")
     if samples.size == 0:
         return b""
@@ -397,12 +477,30 @@ def append_end_time_after_input(cmd: list[str], start_sec: Optional[float], end_
         cmd.extend(["-to", f"{end_sec:.6g}"])
 
 
+def build_repair_input_args(sample_info: dict[str, Any]) -> list[str]:
+    """
+    破損・ヘッダ欠損ファイル修復用に、サンプルファイルから抽出した入力ヒント引数を生成する。
+    """
+    args = ["-err_detect", "ignore_err", "-fflags", "+genpts+igndts"]
+    fmt_name = sample_info.get("format_name")
+    if fmt_name and fmt_name not in ("rawvideo", "data"):
+        args.extend(["-f", str(fmt_name)])
+    return args
+
+
+async def save_upload_to_path(upload: UploadFile, dest_path: str):
+    with open(dest_path, "wb") as buffer:
+        while chunk := await upload.read(1024 * 1024):
+            buffer.write(chunk)
+
+
 @app.post("/convert")
 async def convert_media(
     request: Request,
     background_tasks: BackgroundTasks,
     file: UploadFile = File(...),
     format: str = Form(...),
+    sample_file: Optional[UploadFile] = File(None),
     vcodec: Optional[str] = Form(None),
     pix_fmt: Optional[str] = Form(None),
     aspect: Optional[str] = Form(None),
@@ -429,10 +527,20 @@ async def convert_media(
     output_filename = f"{base_name}.{target_ext}"
     output_path = os.path.join(work_dir, output_filename)
 
+    sample_path: Optional[str] = None
+    sample_info: dict[str, Any] = {}
+
     try:
-        with open(input_path, "wb") as buffer:
-            while chunk := await file.read(1024 * 1024):
-                buffer.write(chunk)
+        await save_upload_to_path(file, input_path)
+
+        if sample_file is not None and (sample_file.filename or ""):
+            sample_name = sample_file.filename or f"sample_{uuid.uuid4().hex}"
+            sample_path = os.path.join(work_dir, f"sample_{sample_name}")
+            await save_upload_to_path(sample_file, sample_path)
+            sample_info = probe_media_info(sample_path)
+
+        input_info = probe_media_info(input_path)
+        needs_sample_repair = bool(sample_path and not input_info.get("valid"))
 
         start_sec = parse_time_to_seconds(start_time)
         end_sec = parse_time_to_seconds(end_time)
@@ -453,12 +561,14 @@ async def convert_media(
         # --- 1〜4bit / 6bit PCM (Signed / Unsigned) 専用パイプライン ---
         if custom_bit_info is not None:
             low_bits, is_signed = custom_bit_info
-            src_ch, src_sr = probe_audio_params(input_path)
+            src_ch, src_sr = probe_audio_params(input_path, sample_path)
             ch_val = str(channels).strip() if not is_empty_param(channels) else (src_ch or "1")
             sr_val = str(sample_rate).strip() if not is_empty_param(sample_rate) else (src_sr or "44100")
 
             temp_s16_path = os.path.join(work_dir, "temp_s16.raw")
             cmd = ["ffmpeg", "-y", "-threads", "1"]
+            if needs_sample_repair:
+                cmd.extend(["-err_detect", "ignore_err", "-fflags", "+genpts+igndts"])
             append_time_args_before_input(cmd, start_sec)
             cmd.extend(["-i", input_path])
             append_end_time_after_input(cmd, start_sec, end_sec)
@@ -474,12 +584,28 @@ async def convert_media(
                 "-f", "s16le",
                 temp_s16_path
             ])
-            print(f"実行コマンド({low_bits}bit {'signed' if is_signed else 'unsigned'}, force_1x={force_1x_speed}): {' '.join(cmd)}")
 
             res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+
+            # 破損入力時はサンプルファイルのフォーマットヒントを付与して再試行
+            if (res.returncode != 0 or not os.path.exists(temp_s16_path) or os.path.getsize(temp_s16_path) == 0) and sample_path:
+                retry_cmd = ["ffmpeg", "-y", "-threads", "1"]
+                retry_cmd.extend(build_repair_input_args(sample_info))
+                append_time_args_before_input(retry_cmd, start_sec)
+                retry_cmd.extend(["-i", input_path])
+                append_end_time_after_input(retry_cmd, start_sec, end_sec)
+                retry_cmd.extend([
+                    "-vn",
+                    "-ac", ch_val,
+                    "-ar", sr_val,
+                    "-af", ",".join(audio_filters),
+                    "-f", "s16le",
+                    temp_s16_path
+                ])
+                res = subprocess.run(retry_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+
             if res.returncode != 0 or not os.path.exists(temp_s16_path):
                 err_detail = extract_ffmpeg_error(res.stderr)
-                print(f"FFmpeg前処理エラー:\n{res.stderr}")
                 cleanup_dir(work_dir)
                 raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
@@ -488,7 +614,7 @@ async def convert_media(
 
             if len(raw_s16) == 0:
                 cleanup_dir(work_dir)
-                raise HTTPException(status_code=400, detail="変換対象の音声データが空です（開始・終了時間の指定を確認してください）。")
+                raise HTTPException(status_code=400, detail="変換対象の音声データが空です。")
 
             processed_bytes = process_custom_bit_pcm(raw_s16, low_bits, is_signed=is_signed, is_raw=is_raw)
 
@@ -521,131 +647,147 @@ async def convert_media(
                 wrap_res = subprocess.run(wrap_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
                 if wrap_res.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
                     err_detail = extract_ffmpeg_error(wrap_res.stderr)
-                    print(f"FFmpegコンテナ出力エラー:\n{wrap_res.stderr}")
                     cleanup_dir(work_dir)
                     raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
-        # --- 通常のFFmpeg変換パイプライン ---
+        # --- 通常のFFmpeg変換パイプライン（＋サンプルファイルによる修復対応） ---
         else:
-            probe_cmd = [
-                "ffprobe", "-v", "error",
-                "-select_streams", "v:0",
-                "-show_entries", "stream=codec_type",
-                "-of", "default=noprint_wrappers=1:nokey=1",
-                input_path
-            ]
-            probe_res = subprocess.run(probe_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            has_video_stream = bool(probe_res.stdout.strip())
+            has_video_stream = bool(input_info.get("has_video"))
+            if not has_video_stream and sample_info.get("has_video") and needs_sample_repair:
+                has_video_stream = True
 
-            cmd = ["ffmpeg", "-y", "-threads", "1"]
-            append_time_args_before_input(cmd, start_sec)
-            cmd.extend(["-i", input_path])
-            append_end_time_after_input(cmd, start_sec, end_sec)
+            eff_resolution = resolution
+            if is_empty_param(eff_resolution) and needs_sample_repair and sample_info.get("width") and sample_info.get("height"):
+                eff_resolution = f"{sample_info['width']}x{sample_info['height']}"
 
-            if is_raw:
-                cmd.append("-vn")
-                ac_out = real_acodec or "pcm_s16le"
-                cmd.extend(["-acodec", ac_out])
+            eff_fps = fps
+            if is_empty_param(eff_fps) and needs_sample_repair and sample_info.get("fps"):
+                eff_fps = str(sample_info["fps"])
 
-                if not is_empty_param(channels):
-                    cmd.extend(["-ac", str(channels).strip()])
-                if not is_empty_param(sample_rate):
-                    cmd.extend(["-ar", str(sample_rate).strip()])
+            eff_channels = str(channels).strip() if not is_empty_param(channels) else (
+                sample_info.get("channels") if needs_sample_repair else None
+            )
+            eff_sample_rate = str(sample_rate).strip() if not is_empty_param(sample_rate) else (
+                sample_info.get("sample_rate") if needs_sample_repair else None
+            )
 
-                audio_filters = build_audio_filters(volume, spd_float)
-                if audio_filters:
-                    cmd.extend(["-af", ",".join(audio_filters)])
+            def build_main_cmd(use_repair_args: bool) -> list[str]:
+                c = ["ffmpeg", "-y", "-threads", "1"]
+                if use_repair_args:
+                    c.extend(build_repair_input_args(sample_info))
+                append_time_args_before_input(c, start_sec)
+                c.extend(["-i", input_path])
+                append_end_time_after_input(c, start_sec, end_sec)
 
-                if not is_empty_param(audio_bitrate):
-                    cmd.extend(["-b:a", str(audio_bitrate).strip()])
+                if is_raw:
+                    c.append("-vn")
+                    ac_out = real_acodec or "pcm_s16le"
+                    c.extend(["-acodec", ac_out])
 
-                pcm_fmt_map = {
-                    "pcm_s16le": "s16le",
-                    "pcm_s24le": "s24le",
-                    "pcm_s32le": "s32le",
-                    "pcm_u8": "u8",
-                    "pcm_s8": "s8",
-                    "pcm_u16le": "u16le",
-                    "pcm_s16be": "s16be",
-                }
-                raw_fmt = pcm_fmt_map.get(ac_out)
-                cmd.extend(["-f", raw_fmt if raw_fmt else "data"])
-
-            else:
-                video_filters = []
-                if spd_float is not None and abs(spd_float - 1.0) >= 1e-6 and has_video_stream:
-                    video_filters.append(f"setpts=PTS/{spd_float:.6g}")
-
-                if has_video_stream and not is_empty_param(vcodec) and str(vcodec).strip().lower() != "an":
-                    vc_lower = str(vcodec).lower().strip()
-                    if vc_lower in ["h.264", "h264"]:
-                        real_vcodec = "libx264"
-                    elif vc_lower in ["h.265", "h265", "hevc"]:
-                        real_vcodec = "libx265"
-                    elif vc_lower in ["h.263", "h263"]:
-                        real_vcodec = "h263"
-                    elif vc_lower in ["divx", "mpeg-4", "mpeg4"]:
-                        real_vcodec = "mpeg4"
-                    elif vc_lower in ["mjpeg"]:
-                        real_vcodec = "mjpeg"
-                    else:
-                        real_vcodec = str(vcodec).strip()
-
-                    cmd.extend(["-vcodec", real_vcodec])
-                    if vc_lower == "divx":
-                        cmd.extend(["-vtag", "DX50"])
-
-                    if not is_empty_param(pix_fmt):
-                        cmd.extend(["-pix_fmt", str(pix_fmt).strip()])
-                    if not is_empty_param(aspect):
-                        cmd.extend(["-aspect", str(aspect).strip()])
-                    if not is_empty_param(resolution):
-                        cmd.extend(["-s", str(resolution).strip()])
-                    if not is_empty_param(fps):
-                        cmd.extend(["-r", str(fps).strip()])
-                    if not is_empty_param(video_bitrate):
-                        cmd.extend(["-b:v", str(video_bitrate).strip()])
-                    if video_filters:
-                        cmd.extend(["-vf", ",".join(video_filters)])
-                    if target_ext in ["mp4", "m4v", "mov"]:
-                        cmd.extend(["-movflags", "+faststart"])
-                else:
-                    cmd.append("-vn")
-
-                if real_acodec:
-                    cmd.extend(["-acodec", real_acodec])
-
-                    ch_param = str(channels).strip() if not is_empty_param(channels) else None
-                    sr_param = str(sample_rate).strip() if not is_empty_param(sample_rate) else None
-
-                    if real_acodec == "libopencore_amrnb":
-                        ch_param = ch_param or "1"
-                        sr_param = sr_param or "8000"
-                    elif real_acodec in ("libvo_amrwbenc", "libopencore_amrwb"):
-                        ch_param = ch_param or "1"
-                        sr_param = sr_param or "16000"
-
-                    if ch_param:
-                        cmd.extend(["-ac", ch_param])
-                    if sr_param:
-                        cmd.extend(["-ar", sr_param])
+                    if eff_channels:
+                        c.extend(["-ac", str(eff_channels)])
+                    if eff_sample_rate:
+                        c.extend(["-ar", str(eff_sample_rate)])
 
                     audio_filters = build_audio_filters(volume, spd_float)
                     if audio_filters:
-                        cmd.extend(["-af", ",".join(audio_filters)])
+                        c.extend(["-af", ",".join(audio_filters)])
 
                     if not is_empty_param(audio_bitrate):
-                        cmd.extend(["-b:a", str(audio_bitrate).strip()])
+                        c.extend(["-b:a", str(audio_bitrate).strip()])
+
+                    pcm_fmt_map = {
+                        "pcm_s16le": "s16le",
+                        "pcm_s24le": "s24le",
+                        "pcm_s32le": "s32le",
+                        "pcm_u8": "u8",
+                        "pcm_s8": "s8",
+                        "pcm_u16le": "u16le",
+                        "pcm_s16be": "s16be",
+                    }
+                    raw_fmt = pcm_fmt_map.get(ac_out)
+                    c.extend(["-f", raw_fmt if raw_fmt else "data"])
                 else:
-                    cmd.append("-an")
+                    video_filters = []
+                    if spd_float is not None and abs(spd_float - 1.0) >= 1e-6 and has_video_stream:
+                        video_filters.append(f"setpts=PTS/{spd_float:.6g}")
 
-            cmd.extend(["-threads", "1", output_path])
-            print(f"実行コマンド(force_1x={force_1x_speed}): {' '.join(cmd)}")
+                    if has_video_stream and not is_empty_param(vcodec) and str(vcodec).strip().lower() != "an":
+                        vc_lower = str(vcodec).lower().strip()
+                        if vc_lower in ["h.264", "h264"]:
+                            real_vcodec = "libx264"
+                        elif vc_lower in ["h.265", "h265", "hevc"]:
+                            real_vcodec = "libx265"
+                        elif vc_lower in ["h.263", "h263"]:
+                            real_vcodec = "h263"
+                        elif vc_lower in ["divx", "mpeg-4", "mpeg4"]:
+                            real_vcodec = "mpeg4"
+                        elif vc_lower in ["mjpeg"]:
+                            real_vcodec = "mjpeg"
+                        else:
+                            real_vcodec = str(vcodec).strip()
 
+                        c.extend(["-vcodec", real_vcodec])
+                        if vc_lower == "divx":
+                            c.extend(["-vtag", "DX50"])
+
+                        if not is_empty_param(pix_fmt):
+                            c.extend(["-pix_fmt", str(pix_fmt).strip()])
+                        if not is_empty_param(aspect):
+                            c.extend(["-aspect", str(aspect).strip()])
+                        if not is_empty_param(eff_resolution):
+                            c.extend(["-s", str(eff_resolution).strip()])
+                        if not is_empty_param(eff_fps):
+                            c.extend(["-r", str(eff_fps).strip()])
+                        if not is_empty_param(video_bitrate):
+                            c.extend(["-b:v", str(video_bitrate).strip()])
+                        if video_filters:
+                            c.extend(["-vf", ",".join(video_filters)])
+                        if target_ext in ["mp4", "m4v", "mov"]:
+                            c.extend(["-movflags", "+faststart"])
+                    else:
+                        c.append("-vn")
+
+                    if real_acodec:
+                        c.extend(["-acodec", real_acodec])
+
+                        ch_p = str(eff_channels) if eff_channels else None
+                        sr_p = str(eff_sample_rate) if eff_sample_rate else None
+
+                        if real_acodec == "libopencore_amrnb":
+                            ch_p = ch_p or "1"
+                            sr_p = sr_p or "8000"
+                        elif real_acodec in ("libvo_amrwbenc", "libopencore_amrwb"):
+                            ch_p = ch_p or "1"
+                            sr_p = sr_p or "16000"
+
+                        if ch_p:
+                            c.extend(["-ac", ch_p])
+                        if sr_p:
+                            c.extend(["-ar", sr_p])
+
+                        audio_filters = build_audio_filters(volume, spd_float)
+                        if audio_filters:
+                            c.extend(["-af", ",".join(audio_filters)])
+
+                        if not is_empty_param(audio_bitrate):
+                            c.extend(["-b:a", str(audio_bitrate).strip()])
+                    else:
+                        c.append("-an")
+
+                c.extend(["-threads", "1", output_path])
+                return c
+
+            cmd = build_main_cmd(use_repair_args=needs_sample_repair)
             result = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+
+            # 失敗時、sample_file がある場合は修復オプション付きで1回再試行
+            if (result.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0) and sample_path:
+                retry_cmd = build_main_cmd(use_repair_args=True)
+                result = subprocess.run(retry_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=300)
+
             if result.returncode != 0 or not os.path.exists(output_path) or os.path.getsize(output_path) == 0:
                 err_detail = extract_ffmpeg_error(result.stderr)
-                print(f"FFmpegエラー詳細:\n{result.stderr}")
                 cleanup_dir(work_dir)
                 raise HTTPException(status_code=500, detail=f"FFmpegエラー: {err_detail}")
 
